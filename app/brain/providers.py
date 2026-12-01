@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -22,7 +23,10 @@ class GeminiProvider:
 
     def __init__(self, api_key: str | None = None, model: str | None = None):
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+        self.model = model or os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
+        self._pinned_model = self.model
+        self._preferred_working_model: str | None = None
+        self._cooldown_until: dict[str, float] = {}
 
     def generate(self, messages: list[dict[str, str]], system_prompt: str) -> str:
         if not self.api_key:
@@ -74,12 +78,25 @@ class GeminiProvider:
         return self._post_generate_content(body)
 
     def _candidate_models(self) -> list[str]:
-        candidates = [self.model]
+        if self.model != self._pinned_model:
+            self._pinned_model = self.model
+            self._preferred_working_model = None
+            self._cooldown_until.clear()
+
+        ordered: list[str] = []
+        if self._preferred_working_model:
+            ordered.append(self._preferred_working_model)
+        if self.model not in ordered:
+            ordered.append(self.model)
         if self.model.lower().startswith("gemini-"):
             for fallback in _FALLBACK_GEMINI_MODELS:
-                if fallback not in candidates:
-                    candidates.append(fallback)
-        return candidates
+                if fallback not in ordered:
+                    ordered.append(fallback)
+
+        now = time.monotonic()
+        active = [m for m in ordered if self._cooldown_until.get(m, 0.0) <= now]
+        cooling = [m for m in ordered if self._cooldown_until.get(m, 0.0) > now]
+        return active + cooling
 
     def _post_generate_content(self, body: dict) -> str:
         payload_bytes = json.dumps(body).encode("utf-8")
@@ -101,9 +118,11 @@ class GeminiProvider:
             )
 
             try:
-                with urlopen(request, timeout=25) as response:
+                with urlopen(request, timeout=12) as response:
                     result = json.loads(response.read().decode("utf-8"))
                 last_error = None
+                self._cooldown_until.pop(model_name, None)
+                self._preferred_working_model = model_name
                 break
             except HTTPError as error:
                 try:
@@ -113,9 +132,16 @@ class GeminiProvider:
                     message = "request failed"
                 last_error = GeminiProviderError(f"Gemini API error ({error.code}): {message}")
                 if error.code in {404, 429, 500, 502, 503, 504}:
+                    cooldown_sec = 600.0 if error.code == 404 else 120.0
+                    self._cooldown_until[model_name] = time.monotonic() + cooldown_sec
+                    if self._preferred_working_model == model_name:
+                        self._preferred_working_model = None
                     continue
                 raise last_error from None
             except (URLError, TimeoutError, OSError) as error:
+                self._cooldown_until[model_name] = time.monotonic() + 60.0
+                if self._preferred_working_model == model_name:
+                    self._preferred_working_model = None
                 last_error = GeminiProviderError(f"Gemini connection failed: {error}")
                 continue
 

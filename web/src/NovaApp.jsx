@@ -412,6 +412,9 @@ export default function NovaApp() {
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [cameraPrompt, setCameraPrompt] = useState("What is in front of the camera right now?");
+  const [visionFastMode, setVisionFastMode] = useState(
+    () => localStorage.getItem("nova-vision-fast") !== "false",
+  );
   const [healthInfo, setHealthInfo] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(
@@ -957,7 +960,7 @@ export default function NovaApp() {
     setCameraOpen(true);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { facingMode: "environment", width: { ideal: 800 }, height: { ideal: 450 } },
         audio: false,
       });
       cameraStreamRef.current = stream;
@@ -979,13 +982,15 @@ export default function NovaApp() {
       setCameraError("Camera feed is still warming up.");
       return;
     }
+    const maxEdge = 768;
+    const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
     const base64 = dataUrl.split(",")[1] || "";
     const promptText = cameraPrompt.trim() || "Describe what is visible in this camera snapshot.";
     closeCameraModal();
@@ -1274,146 +1279,127 @@ export default function NovaApp() {
       thinkingRef.current = true;
       setThinking(true);
 
-      if (image) {
-        const response = await fetch(`${normalizedUrl}/vision`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
-          body: JSON.stringify({
+      streamMsgIdRef.current = streamId;
+      setMessages((items) => [
+        ...items,
+        {
+          role: "nova",
+          text: "",
+          time: timestamp(),
+          streamId,
+          streaming: true,
+        },
+      ]);
+      const endpoint = image ? `${normalizedUrl}/vision/stream` : `${normalizedUrl}/chat/stream`;
+      const payloadBody = image
+        ? {
             filename: image.filename,
             content_base64: image.contentBase64,
             prompt: message || "Describe what is in this image.",
             session_id: sessionId,
-          }),
-          signal: abortController.signal,
-        });
-        const payload = await response.json();
-        if (abortController.signal.aborted || myNonce !== cancelNonceRef.current) return;
-        if (!response.ok) throw new Error(payload.detail || `API returned ${response.status}`);
-        const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(2);
-        setModel(payload.model || "");
-        setMessages((items) => [
-          ...items,
-          {
-            role: "nova",
-            text: payload.reply,
-            time: timestamp(),
-            latency: `${elapsedSeconds}s`,
-          },
-        ]);
-        if (speakReplies) speakText(payload.reply);
-      } else {
-        streamMsgIdRef.current = streamId;
-        setMessages((items) => [
-          ...items,
-          {
-            role: "nova",
-            text: "",
-            time: timestamp(),
-            streamId,
-            streaming: true,
-          },
-        ]);
-        const response = await fetch(`${normalizedUrl}/chat/stream`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ message, session_id: sessionId }),
-          signal: abortController.signal,
-        });
-        if (!response.ok) {
-          let detail = `API returned ${response.status}`;
-          try {
-            const errPayload = await response.json();
-            detail = errPayload.detail || detail;
-          } catch {}
-          throw new Error(detail);
-        }
-
-        let streamedText = "";
-        let finalReply = "";
-        let doneModel = "";
-        let doneStopped = false;
-        const reader = response.body?.getReader?.();
-        if (reader) {
-          const decoder = new TextDecoder();
-          let buffer = "";
-          while (true) {
-            const { value, done } = await reader.read();
-            if (abortController.signal.aborted || myNonce !== cancelNonceRef.current) break;
-            if (value) {
-              buffer += decoder.decode(value, { stream: !done });
-              let nl = buffer.indexOf("\n");
-              while (nl !== -1) {
-                const line = buffer.slice(0, nl).trim();
-                buffer = buffer.slice(nl + 1);
-                if (line) {
-                  try {
-                    const evt = JSON.parse(line);
-                    if (evt.type === "token" && typeof evt.text === "string" && evt.text) {
-                      streamedText += evt.text;
-                      const snapshot = streamedText;
-                      setMessages((items) =>
-                        items.map((entry) =>
-                          entry.streamId === streamId ? { ...entry, text: snapshot } : entry,
-                        ),
-                      );
-                    } else if (evt.type === "done") {
-                      finalReply = typeof evt.reply === "string" ? evt.reply : streamedText;
-                      doneModel = evt.model || "";
-                      doneStopped = Boolean(evt.stopped);
-                    }
-                  } catch {}
-                }
-                nl = buffer.indexOf("\n");
-              }
-            }
-            if (done) break;
+            prefer_local: !visionFastMode,
           }
-          const leftover = buffer.trim();
-          if (leftover) {
-            try {
-              const evt = JSON.parse(leftover);
-              if (evt.type === "done") {
-                finalReply = typeof evt.reply === "string" ? evt.reply : streamedText;
-                doneModel = evt.model || "";
-                doneStopped = Boolean(evt.stopped);
-              }
-            } catch {}
-          }
-        } else {
-          const textBody = await response.text();
-          textBody.split("\n").forEach((rawLine) => {
-            const cleanLine = rawLine.trim();
-            if (!cleanLine) return;
-            try {
-              const evt = JSON.parse(cleanLine);
-              if (evt.type === "token" && evt.text) streamedText += evt.text;
-              if (evt.type === "done") {
-                finalReply = evt.reply || streamedText;
-                doneModel = evt.model || "";
-                doneStopped = Boolean(evt.stopped);
-              }
-            } catch {}
-          });
-        }
-
-        if (abortController.signal.aborted || myNonce !== cancelNonceRef.current) return;
-        const resolvedReply = (finalReply || streamedText || "Response stopped.").trim();
-        const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(2);
-        if (doneModel) setModel(doneModel);
-        setMessages((items) =>
-          items.map((entry) =>
-            entry.streamId === streamId
-              ? {
-                  ...entry,
-                  text: doneStopped && !streamedText ? "Response stopped." : resolvedReply,
-                  latency: `${elapsedSeconds}s`,
-                  streaming: false,
-                }
-              : entry,
-          ),
-        );
-        if (speakReplies && !doneStopped) speakText(resolvedReply);
+        : { message, session_id: sessionId };
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payloadBody),
+        signal: abortController.signal,
+      });
+      if (!response.ok) {
+        let detail = `API returned ${response.status}`;
+        try {
+          const errPayload = await response.json();
+          detail = errPayload.detail || detail;
+        } catch {}
+        throw new Error(detail);
       }
+
+      let streamedText = "";
+      let finalReply = "";
+      let doneModel = "";
+      let doneStopped = false;
+      const reader = response.body?.getReader?.();
+      if (reader) {
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (abortController.signal.aborted || myNonce !== cancelNonceRef.current) break;
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+            let nl = buffer.indexOf("\n");
+            while (nl !== -1) {
+              const line = buffer.slice(0, nl).trim();
+              buffer = buffer.slice(nl + 1);
+              if (line) {
+                try {
+                  const evt = JSON.parse(line);
+                  if (evt.type === "token" && typeof evt.text === "string" && evt.text) {
+                    streamedText += evt.text;
+                    const snapshot = streamedText;
+                    setMessages((items) =>
+                      items.map((entry) =>
+                        entry.streamId === streamId ? { ...entry, text: snapshot } : entry,
+                      ),
+                    );
+                  } else if (evt.type === "done") {
+                    finalReply = typeof evt.reply === "string" ? evt.reply : streamedText;
+                    doneModel = evt.model || "";
+                    doneStopped = Boolean(evt.stopped);
+                  }
+                } catch {}
+              }
+              nl = buffer.indexOf("\n");
+            }
+          }
+          if (done) break;
+        }
+        const leftover = buffer.trim();
+        if (leftover) {
+          try {
+            const evt = JSON.parse(leftover);
+            if (evt.type === "done") {
+              finalReply = typeof evt.reply === "string" ? evt.reply : streamedText;
+              doneModel = evt.model || "";
+              doneStopped = Boolean(evt.stopped);
+            }
+          } catch {}
+        }
+      } else {
+        const textBody = await response.text();
+        textBody.split("\n").forEach((rawLine) => {
+          const cleanLine = rawLine.trim();
+          if (!cleanLine) return;
+          try {
+            const evt = JSON.parse(cleanLine);
+            if (evt.type === "token" && evt.text) streamedText += evt.text;
+            if (evt.type === "done") {
+              finalReply = evt.reply || streamedText;
+              doneModel = evt.model || "";
+              doneStopped = Boolean(evt.stopped);
+            }
+          } catch {}
+        });
+      }
+
+      if (abortController.signal.aborted || myNonce !== cancelNonceRef.current) return;
+      const resolvedReply = (finalReply || streamedText || "Response stopped.").trim();
+      const elapsedSeconds = ((performance.now() - startedAt) / 1000).toFixed(2);
+      if (doneModel) setModel(doneModel);
+      setMessages((items) =>
+        items.map((entry) =>
+          entry.streamId === streamId
+            ? {
+                ...entry,
+                text: doneStopped && !streamedText ? "Response stopped." : resolvedReply,
+                latency: `${elapsedSeconds}s`,
+                streaming: false,
+              }
+            : entry,
+        ),
+      );
+      if (speakReplies && !doneStopped) speakText(resolvedReply);
 
       refreshSessionInfo(bearer);
       refreshHistory(bearer);
@@ -2557,9 +2543,25 @@ export default function NovaApp() {
           <section className="glass-modal" role="dialog" aria-modal="true" aria-labelledby="camera-modal-title">
             <div className="drawer-header" style={{ marginBottom: 0 }}>
               <strong id="camera-modal-title">Live Camera Vision</strong>
-              <button type="button" className="btn-glass small" onClick={closeCameraModal}>
-                Close
-              </button>
+              <div style={{ display: "flex", gap: "6px" }}>
+                <button
+                  type="button"
+                  className="btn-glass small"
+                  onClick={() => {
+                    setVisionFastMode((prev) => {
+                      const next = !prev;
+                      localStorage.setItem("nova-vision-fast", String(next));
+                      return next;
+                    });
+                  }}
+                  title="Switch between Fast Cloud (~2-3s, auto-fallback offline) and Offline Local vision"
+                >
+                  {visionFastMode ? "Speed: Fast (~2s)" : "Mode: Offline"}
+                </button>
+                <button type="button" className="btn-glass small" onClick={closeCameraModal}>
+                  Close
+                </button>
+              </div>
             </div>
             {cameraError ? (
               <p style={{ margin: "8px 0", color: "var(--danger)", fontSize: "0.86rem" }}>{cameraError}</p>

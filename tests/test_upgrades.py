@@ -1,12 +1,15 @@
+from io import BytesIO
 import asyncio
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
 import zipfile
 
+from PIL import Image
 from starlette.requests import Request
 
 from app.agents.executor import ACTION_SPECS
@@ -369,6 +372,35 @@ class CodingSelfRepairHealthAndTailscaleTests(unittest.TestCase):
                 events = [json.loads(line) for line in raw_ndjson.strip().splitlines()]
                 self.assertEqual(events[0]["text"], "Hi ")
                 self.assertEqual(events[-1]["reply"], "Hi streamed!")
+
+            # Also verify POST /vision/stream NDJSON endpoint with prefer_local=False
+            fake_brain.gemini_provider = Mock()
+            fake_brain.gemini_provider.model = "gemini-flash-lite-latest"
+            fake_brain.gemini_provider.analyze_image.return_value = "A desk lamp."
+            v_skill = fake_brain.skill_manager.get_skill("vision")
+            v_skill.gemini_provider = fake_brain.gemini_provider
+            import base64
+            vision_resp = fastapi_app.vision_stream(
+                fastapi_app.VisionRequest(
+                    filename="cam.jpg",
+                    content_base64=base64.b64encode(b"\xff\xd8\xff\xe0test").decode("ascii"),
+                    prompt="What is here?",
+                    session_id="s1",
+                    prefer_local=False,
+                ),
+                _make_request(host="127.0.0.1", path="/vision/stream"),
+                authorization=f"Bearer {token}",
+            )
+
+            async def _collect_vis():
+                chunks = []
+                async for chunk in vision_resp.body_iterator:
+                    chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+                return "".join(chunks)
+
+            vis_events = [json.loads(line) for line in asyncio.run(_collect_vis()).strip().splitlines()]
+            self.assertEqual(vis_events[0]["text"], "A desk lamp.")
+            self.assertEqual(vis_events[-1]["reply"], "A desk lamp.")
         finally:
             fastapi_app._token = prev_token
             fastapi_app._brain = prev_brain
@@ -378,6 +410,62 @@ class CodingSelfRepairHealthAndTailscaleTests(unittest.TestCase):
                 fastapi_app.os.environ.pop("NOVA_PRESENTATION_MODE", None)
             else:
                 fastapi_app.os.environ["NOVA_PRESENTATION_MODE"] = prev_mode
+
+
+class VisionAndProviderLatencyTests(unittest.TestCase):
+    def test_vision_resizes_oversized_dimensions_and_supports_fast_cloud_with_local_fallback(self):
+        from app.skills.vision_skill import VisionSkill
+
+        large = Image.new("RGB", (1920, 1080), (10, 90, 180))
+        raw_buf = BytesIO()
+        large.save(raw_buf, format="JPEG", quality=92)
+        resized_bytes, mime = VisionSkill._prepare_image_bytes(raw_buf.getvalue(), "image/jpeg")
+        self.assertEqual(mime, "image/jpeg")
+        with Image.open(BytesIO(resized_bytes)) as checked:
+            self.assertLessEqual(max(checked.size), 896)
+
+        gemini = Mock()
+        gemini.analyze_image.return_value = "Cloud fast answer"
+        local_calls = []
+
+        def fake_ollama_chat(model, messages, **_kw):
+            local_calls.append(model)
+            return SimpleNamespace(message=SimpleNamespace(content="Offline local answer"))
+
+        skill = VisionSkill(gemini_provider=gemini, ollama_chat=fake_ollama_chat, vision_model="qwen2.5vl")
+        fast_reply = skill.analyze_bytes(resized_bytes, "image/jpeg", "Describe", prefer_local=False)
+        self.assertEqual(fast_reply, "Cloud fast answer")
+        self.assertEqual(local_calls, [])
+
+        from app.brain.providers import GeminiProviderError
+        gemini.analyze_image.side_effect = GeminiProviderError("offline")
+        fallback_reply = skill.analyze_bytes(resized_bytes, "image/jpeg", "Describe", prefer_local=False)
+        self.assertEqual(fallback_reply, "Offline local answer")
+        self.assertEqual(local_calls, ["qwen2.5vl"])
+
+    @patch("app.brain.providers.urlopen")
+    def test_gemini_provider_promotes_fast_working_model_after_503(self, mock_urlopen):
+        from app.brain.providers import GeminiProvider
+
+        err_503 = HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=BytesIO(b'{"error":{"message":"busy"}}'),
+        )
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value.read.return_value = json.dumps(
+            {"candidates": [{"content": {"parts": [{"text": "Fast OK"}]}}]}
+        ).encode("utf-8")
+        mock_urlopen.side_effect = [err_503, ok_resp, ok_resp]
+
+        provider = GeminiProvider(api_key="test-key", model="gemini-3.8-flash")
+        self.assertEqual(provider.generate([{"role": "user", "content": "hi"}], "sys"), "Fast OK")
+        self.assertEqual(provider.generate([{"role": "user", "content": "hi2"}], "sys"), "Fast OK")
+        # Second call skips the cooled-down 503 model and hits working fallback directly
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertIn("gemini-3.5-flash", mock_urlopen.call_args_list[2].args[0].full_url)
 
 
 if __name__ == "__main__":

@@ -232,6 +232,7 @@ class VisionRequest(BaseModel):
     content_base64: str = Field(min_length=1, max_length=14_000_000)
     prompt: str = Field(default="Describe what is in this image.", max_length=1000)
     session_id: str = Field(default="default", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    prefer_local: bool | None = None
 
 
 class PairRequest(BaseModel):
@@ -452,14 +453,7 @@ def upload_file_to_laptop(
     return saved
 
 
-@app.post("/vision")
-def vision_query(
-    body: VisionRequest,
-    request: Request,
-    authorization: str | None = Header(default=None),
-):
-    _require_secure_transport(request)
-    user_id = _authorize(authorization)
+def _validate_vision_payload(body: VisionRequest) -> tuple[bytes, str, str]:
     if _presentation_mode_enabled():
         raise HTTPException(status_code=403, detail="Vision analysis is disabled in presentation mode.")
     ext = Path(body.filename).suffix.lower()
@@ -476,13 +470,31 @@ def vision_query(
         raise HTTPException(status_code=400, detail="Image size must be between 1 byte and 10 MB.")
     mime_type = mimetypes.guess_type(body.filename)[0] or "image/png"
     prompt = body.prompt.strip() or "Describe what is in this image."
+    return image_bytes, mime_type, prompt
+
+
+@app.post("/vision")
+def vision_query(
+    body: VisionRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_secure_transport(request)
+    user_id = _authorize(authorization)
+    image_bytes, mime_type, prompt = _validate_vision_payload(body)
 
     brain = _brain_for_session(user_id, body.session_id)
+    use_local = body.prefer_local if body.prefer_local is not None else (brain.primary_provider != "gemini")
+    skill_args = (
+        (image_bytes, mime_type, prompt)
+        if use_local
+        else (image_bytes, mime_type, prompt, False)
+    )
     stop_before = brain._stop_seq if isinstance(getattr(brain, "_stop_seq", None), int) else None
     with brain._think_lock:
         try:
             reply = brain.skill_manager.execute_skill(
-                "vision", "analyze_bytes", (image_bytes, mime_type, prompt)
+                "vision", "analyze_bytes", skill_args
             )
         except Exception:
             raise HTTPException(status_code=502, detail="NOVA could not analyze that image.") from None
@@ -492,10 +504,94 @@ def vision_query(
             _auto_save_history(brain, body.session_id)
     active_model = (
         brain.gemini_provider.model
-        if brain.primary_provider == "gemini"
+        if (brain.primary_provider == "gemini" or not use_local)
         else brain.model
     )
     return {"reply": reply, "model": active_model}
+
+
+@app.post("/vision/stream")
+def vision_stream(
+    body: VisionRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_secure_transport(request)
+    user_id = _authorize(authorization)
+    image_bytes, mime_type, prompt = _validate_vision_payload(body)
+
+    brain = _brain_for_session(user_id, body.session_id)
+    use_local = body.prefer_local if body.prefer_local is not None else (brain.primary_provider != "gemini")
+    active_model = (
+        brain.gemini_provider.model
+        if (brain.primary_provider == "gemini" or not use_local)
+        else brain.model
+    )
+
+    def _event_lines():
+        stop_before = brain._stop_seq if isinstance(getattr(brain, "_stop_seq", None), int) else None
+        cancel_event = threading.Event()
+        with brain._think_lock:
+            with brain._stop_lock:
+                brain._active_cancel_event = cancel_event
+            final_reply = ""
+            stopped = False
+            try:
+                vision_skill = brain.skill_manager.get_skill("vision")
+                stream_fn = getattr(vision_skill, "analyze_bytes_stream", None)
+                if callable(stream_fn):
+                    for chunk in stream_fn(
+                        image_bytes,
+                        mime_type,
+                        prompt,
+                        prefer_local=use_local,
+                        cancel_event=cancel_event,
+                    ):
+                        if chunk.get("type") == "done":
+                            final_reply = str(chunk.get("reply") or "")
+                            stopped = bool(chunk.get("stopped")) or cancel_event.is_set() or (
+                                stop_before is not None and getattr(brain, "_stop_seq", None) != stop_before
+                            )
+                            payload = dict(chunk)
+                            payload.setdefault("model", active_model)
+                            payload["stopped"] = stopped
+                            yield json.dumps(payload, ensure_ascii=False) + "\n"
+                        else:
+                            yield json.dumps(chunk, ensure_ascii=False) + "\n"
+                else:
+                    args = (
+                        (image_bytes, mime_type, prompt)
+                        if use_local
+                        else (image_bytes, mime_type, prompt, False)
+                    )
+                    final_reply = str(brain.skill_manager.execute_skill("vision", "analyze_bytes", args))
+                    stopped = cancel_event.is_set() or (
+                        stop_before is not None and getattr(brain, "_stop_seq", None) != stop_before
+                    )
+                    yield json.dumps({"type": "token", "text": final_reply}, ensure_ascii=False) + "\n"
+                    yield json.dumps(
+                        {"type": "done", "reply": final_reply, "stopped": stopped, "model": active_model},
+                        ensure_ascii=False,
+                    ) + "\n"
+                if not stopped and final_reply:
+                    brain._record_turn({"role": "user", "content": f"[Image: {body.filename}] {prompt}"}, final_reply)
+                    _auto_save_history(brain, body.session_id)
+            except Exception:
+                yield json.dumps(
+                    {
+                        "type": "done",
+                        "reply": "NOVA could not analyze that image.",
+                        "stopped": False,
+                        "model": active_model,
+                    },
+                    ensure_ascii=False,
+                ) + "\n"
+            finally:
+                with brain._stop_lock:
+                    if brain._active_cancel_event is cancel_event:
+                        brain._active_cancel_event = None
+
+    return StreamingResponse(_event_lines(), media_type="application/x-ndjson")
 
 
 @app.get("/health")

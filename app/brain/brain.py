@@ -1114,9 +1114,11 @@ class Brain:
             if not shot_reply.startswith(prefix):
                 return shot_reply
             shot_path = shot_reply[len(prefix):].rstrip(".")
+            prefer_local = self.primary_provider != "gemini"
+            args = (shot_path, screen_prompt) if prefer_local else (shot_path, screen_prompt, False)
             try:
                 return self.skill_manager.execute_skill(
-                    "vision", "analyze_path", (shot_path, screen_prompt)
+                    "vision", "analyze_path", args
                 )
             except (OSError, ValueError) as error:
                 return str(error)
@@ -1132,8 +1134,10 @@ class Brain:
         if vision_match:
             img_path = vision_match.group(1).strip()
             prompt = (vision_match.group(2) or "Describe what is in this image.").strip()
+            prefer_local = self.primary_provider != "gemini"
+            args = (img_path, prompt) if prefer_local else (img_path, prompt, False)
             try:
-                return self.skill_manager.execute_skill("vision", "analyze_path", (img_path, prompt))
+                return self.skill_manager.execute_skill("vision", "analyze_path", args)
             except (OSError, ValueError) as error:
                 return str(error)
 
