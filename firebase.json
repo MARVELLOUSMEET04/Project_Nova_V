@@ -1,0 +1,18 @@
+{
+  "hosting": {
+    "site": "nova-ai-04",
+    "public": "web/dist",
+    "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
+    "rewrites": [
+      {
+        "source": "/health",
+        "run": { "serviceId": "nova-api", "region": "asia-south1", "pinTag": true }
+      },
+      {
+        "source": "/chat",
+        "run": { "serviceId": "nova-api", "region": "asia-south1", "pinTag": true }
+      },
+      { "source": "**", "destination": "/index.html" }
+    ]
+  }
+}

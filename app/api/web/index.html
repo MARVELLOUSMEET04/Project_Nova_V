@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <title>NOVA Companion</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true">N</div>
+      <div>
+        <p class="eyebrow">PERSONAL ASSISTANT</p>
+        <h1>NOVA</h1>
+      </div>
+      <span id="connection" class="connection" aria-live="polite">Checking…</span>
+      <button id="files-toggle" type="button" class="secondary compact">Files</button>
+      <button id="speak-toggle" type="button" class="secondary compact">Speak: Off</button>
+    </header>
+
+    <section class="auth-card" aria-labelledby="auth-title">
+      <div>
+        <p class="eyebrow">SECURE CONNECTION</p>
+        <h2 id="auth-title">Connect to your NOVA</h2>
+        <p class="hint">Enter the private token configured on your PC. It stays in this browser tab.</p>
+      </div>
+      <form id="token-form" class="token-form">
+        <label class="sr-only" for="token">NOVA access token</label>
+        <input id="token" name="token" type="password" autocomplete="off" placeholder="Access token" required>
+        <button type="submit" class="secondary">Connect</button>
+      </form>
+    </section>
+
+    <section id="files-card" class="auth-card files-card" hidden aria-label="Shared files">
+      <div class="files-top">
+        <h2>Laptop ↔ Phone Files</h2>
+        <div class="files-actions">
+          <button id="refresh-files" type="button" class="secondary compact">Refresh</button>
+          <label class="upload-pill">
+            Send to PC
+            <input id="upload-file" type="file" hidden>
+          </label>
+        </div>
+      </div>
+      <p id="upload-note" class="hint" hidden></p>
+      <div id="shares-list" class="shares-list"></div>
+    </section>
+
+    <section class="chat-card" aria-label="Chat with NOVA">
+      <div id="messages" class="messages" aria-live="polite">
+        <div class="welcome">
+          <span class="welcome-icon" aria-hidden="true">✦</span>
+          <h2>What can I help with?</h2>
+          <p>Ask NOVA a question or request an approved PC action.</p>
+        </div>
+      </div>
+      <form id="chat-form" class="chat-form">
+        <label class="sr-only" for="message">Message NOVA</label>
+        <textarea id="message" name="message" rows="1" maxlength="2000" placeholder="Message NOVA…" required></textarea>
+        <button id="mic" type="button" class="secondary" aria-label="Speak message">Mic</button>
+        <button id="send" type="submit" aria-label="Send message">Send</button>
+      </form>
+      <p class="privacy-note">Messages go to the PC running NOVA. Gemini may receive them if it handles the request.</p>
+    </section>
+  </main>
+</body>
+</html>

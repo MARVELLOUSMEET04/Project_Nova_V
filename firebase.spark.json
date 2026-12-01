@@ -1,0 +1,8 @@
+{
+  "hosting": {
+    "site": "nova-ai-04",
+    "public": "web/dist",
+    "ignore": ["firebase.spark.json", "firebase.json", "**/.*", "**/node_modules/**"],
+    "rewrites": [{ "source": "**", "destination": "/index.html" }]
+  }
+}

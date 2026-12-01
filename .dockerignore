@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+__pycache__
+.env
+.env.*
+!.env.example
+.certs
+data
+models
+web
+node_modules
+*.pyc
+tests
