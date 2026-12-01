@@ -22,7 +22,7 @@ import tempfile
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.id_token import verify_firebase_token
@@ -36,6 +36,7 @@ from app.notes.note_store import NoteStore
 from app.notes.notes_skill import NotesSkill
 from app.skills.file_share_skill import FileShareSkill
 from app.skills.vision_skill import ALLOWED_IMAGE_EXTENSIONS, MAX_IMAGE_BYTES
+from app.speech.voice_manager import DEFAULT_NEURAL_VOICE, VoiceManager, VoiceUnavailableError
 from app.utils.config import load_local_environment
 from app.utils.paths import get_asset_path
 from app.utils.windows_app import (
@@ -98,6 +99,9 @@ def _new_brain() -> Brain:
             "system_control",
             "vision",
             "coding",
+            "email",
+            "calendar",
+            "briefing",
         ):
             brain.skill_manager.register_skill(skill_name, _DisabledPresentationSkill())
         brain._sessions_disabled = True
@@ -245,12 +249,29 @@ class DesktopSettingsRequest(BaseModel):
     auto_start_hands_free: bool | None = None
     auto_start_web: bool | None = None
     lan_mode: bool | None = None
+    auto_morning_briefing: bool | None = None
+    briefing_hour: int | None = None
 
 
 class WebReadRequest(BaseModel):
     url: str = Field(min_length=4, max_length=2048)
     mode: str = Field(default="read", max_length=16)
     session_id: str = Field(default="default", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class VoiceTtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    voice: str = Field(default=DEFAULT_NEURAL_VOICE, max_length=64)
+
+
+_tts_voice_manager: VoiceManager | None = None
+
+
+def _get_tts_voice_manager() -> VoiceManager:
+    global _tts_voice_manager
+    if _tts_voice_manager is None:
+        _tts_voice_manager = VoiceManager()
+    return _tts_voice_manager
 
 
 def _authorize(authorization: str | None) -> str:
@@ -665,6 +686,8 @@ def _default_desktop_status() -> dict:
         "auto_start_ollama": prefs.auto_start_ollama,
         "auto_start_hands_free": prefs.auto_start_hands_free,
         "auto_start_web": prefs.auto_start_web,
+        "auto_morning_briefing": prefs.auto_morning_briefing,
+        "briefing_hour": prefs.briefing_hour,
         "last_status": "",
     }
 
@@ -756,6 +779,13 @@ def update_desktop_settings(
                 auto_start_ollama=patch.get("auto_start_ollama", prefs.auto_start_ollama),
                 auto_start_hands_free=patch.get("auto_start_hands_free", prefs.auto_start_hands_free),
                 remember_local_token=prefs.remember_local_token,
+                auto_morning_briefing=patch.get("auto_morning_briefing", prefs.auto_morning_briefing),
+                briefing_hour=(
+                    max(0, min(23, int(patch["briefing_hour"])))
+                    if "briefing_hour" in patch and patch["briefing_hour"] is not None
+                    else prefs.briefing_hour
+                ),
+                last_briefing_date=prefs.last_briefing_date,
             )
             save_desktop_prefs(updated)
             if "auto_start_windows" in patch:
@@ -826,6 +856,66 @@ def desktop_phone_connect(request: Request, authorization: str | None = Header(d
         "tailscale_pair_url": ts_pair_url,
         "tailscale_qr_rows": ts_qr_rows,
     }
+
+
+def _default_integrations_status() -> dict:
+    from app.skills.google_workspace import GoogleWorkspaceAuth
+
+    prefs = load_desktop_prefs()
+    email_skill = _brain.skill_manager.get_skill("email")
+    auth = getattr(email_skill, "auth", None) or GoogleWorkspaceAuth()
+    status = auth.status()
+    status["auto_morning_briefing"] = bool(prefs.auto_morning_briefing)
+    status["briefing_hour"] = int(prefs.briefing_hour)
+    status["last_briefing_date"] = str(prefs.last_briefing_date or "")
+    return status
+
+
+@app.get("/desktop/briefing")
+def desktop_briefing(request: Request, authorization: str | None = Header(default=None)):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Personal briefing is disabled in presentation mode.")
+    getter = _desktop_hooks.get("get_briefing")
+    if callable(getter):
+        briefing_text = str(getter() or "")
+    else:
+        briefing_text = str(_brain.skill_manager.execute_skill("briefing", "daily", None))
+    return {"briefing": briefing_text, "alerts": pop_ui_alerts()}
+
+
+@app.get("/desktop/integrations")
+def desktop_integrations(request: Request, authorization: str | None = Header(default=None)):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Workspace integrations are disabled in presentation mode.")
+    getter = _desktop_hooks.get("get_integrations")
+    return getter() if callable(getter) else _default_integrations_status()
+
+
+@app.post("/desktop/integrations/google-connect")
+def desktop_connect_google(request: Request, authorization: str | None = Header(default=None)):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Google authentication is disabled in presentation mode.")
+    client = request.client.host if request.client else "127.0.0.1"
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="Google sign-in must be completed from the host PC.")
+    connector = _desktop_hooks.get("connect_google")
+    try:
+        if callable(connector):
+            return connector()
+        email_skill = _brain.skill_manager.get_skill("email")
+        auth = getattr(email_skill, "auth", None)
+        if auth is None:
+            raise ValueError("Google Workspace skill is not initialized.")
+        auth.connect_interactive()
+        return _default_integrations_status()
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
 
 
 def _auto_save_history(brain: Brain, session_id: str) -> None:
@@ -928,6 +1018,12 @@ def control(
         stop_fn = getattr(brain, "request_stop", None)
         if callable(stop_fn):
             stop_fn()
+        voice_stop = _desktop_hooks.get("stop_speaking")
+        if callable(voice_stop):
+            try:
+                voice_stop()
+            except Exception:
+                pass
         return _session_summary(brain)
 
     if action == "reset_chat":
@@ -1058,6 +1154,30 @@ def web_read(body: WebReadRequest, request: Request, authorization: str | None =
     except Exception:
         raise HTTPException(status_code=502, detail="Web reader failed to fetch the requested page.") from None
     return {"content": output, "mode": mode}
+
+
+@app.post("/voice/tts")
+def synthesize_voice_tts(
+    body: VoiceTtsRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    try:
+        audio_bytes = _get_tts_voice_manager().synthesize_speech_bytes(
+            body.text,
+            voice=body.voice,
+        )
+    except VoiceUnavailableError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from None
+    except Exception:
+        raise HTTPException(status_code=502, detail="Neural voice synthesis failed.") from None
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 _WEB_DIST_DIR = get_asset_path("web", "dist")

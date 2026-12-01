@@ -172,6 +172,10 @@ class NovaZeroClickRuntime:
             "update_settings": self.update_settings,
             "start_ollama": self.start_ollama,
             "enable_phone_connect": self.enable_phone_connect,
+            "stop_speaking": self.voice.stop_speaking,
+            "get_briefing": self.get_briefing,
+            "get_integrations": self.get_integrations,
+            "connect_google": self.connect_google,
         })
 
         if self.prefs.auto_start_ollama and not is_ollama_running():
@@ -226,6 +230,7 @@ class NovaZeroClickRuntime:
                 on_command=self._on_hands_free_command,
                 on_error=self._on_hands_free_error,
                 on_wake=lambda: self._notify("NOVA Listening", "Heard 'Hey NOVA' — listening..."),
+                on_barge_in=lambda: self.brain.request_stop(),
             )
             try:
                 listener.start()
@@ -239,16 +244,32 @@ class NovaZeroClickRuntime:
 
     def _on_hands_free_command(self, command: str) -> None:
         def _run() -> None:
+            listener = self._hands_free
+            if self.voice_replies_enabled and hasattr(self.brain, "think_stream"):
+                if listener is not None:
+                    listener.set_speaking(True)
+                try:
+                    reply = self.voice.speak_stream(self.brain.think_stream(command))
+                except Exception as error:
+                    reply = f"Voice command failed: {error}"
+                finally:
+                    if listener is not None:
+                        listener.set_speaking(False)
+                fastapi_app.push_ui_alert(f"Voice ({command}): {reply}")
+                self._notify("NOVA Voice", reply[:220])
+                self._notify_ui()
+                return
+
             try:
                 reply = self.brain.think(command)
             except Exception as error:
                 reply = f"Voice command failed: {error}"
             fastapi_app.push_ui_alert(f"Voice ({command}): {reply}")
             self._notify("NOVA Voice", reply[:220])
-            if self.voice_replies_enabled and self._hands_free is not None:
-                self._hands_free.set_speaking(True)
+            if self.voice_replies_enabled and listener is not None:
+                listener.set_speaking(True)
                 try:
-                    self.voice.speak(reply)
+                    self.voice.speak_reply(reply)
                 except Exception:
                     pass
                 finally:
@@ -292,9 +313,33 @@ class NovaZeroClickRuntime:
                 self._notify("NOVA Reminder", formatted[:220])
                 if self.voice_replies_enabled:
                     try:
-                        self.voice.speak(formatted)
+                        self.voice.speak_reply(formatted)
                     except Exception:
                         pass
+
+            self._maybe_emit_morning_briefing()
+
+    def _maybe_emit_morning_briefing(self) -> None:
+        if not self.prefs.auto_morning_briefing or self._poll_cycles < 1 or self._stop_event.is_set():
+            return
+        now = datetime.now()
+        today_str = now.date().isoformat()
+        if now.hour < int(getattr(self.prefs, "briefing_hour", 8)) or self.prefs.last_briefing_date == today_str:
+            return
+        try:
+            briefing = self.get_briefing()
+        except Exception:
+            return
+        self.prefs.last_briefing_date = today_str
+        save_desktop_prefs(self.prefs, self.prefs_path)
+        fastapi_app.push_ui_alert(briefing)
+        self._notify("NOVA Morning Briefing", briefing[:220])
+        if self.voice_replies_enabled:
+            try:
+                self.voice.speak_reply(briefing)
+            except Exception:
+                pass
+        self._notify_ui()
 
     def _notify(self, title: str, message: str) -> None:
         if self.on_notify is not None:
@@ -376,8 +421,38 @@ class NovaZeroClickRuntime:
             "auto_start_ollama": bool(self.prefs.auto_start_ollama),
             "auto_start_hands_free": bool(self.prefs.auto_start_hands_free),
             "auto_start_web": bool(self.prefs.auto_start_web),
+            "auto_morning_briefing": bool(self.prefs.auto_morning_briefing),
+            "briefing_hour": int(self.prefs.briefing_hour),
             "last_status": self.last_status,
         }
+
+    def get_briefing(self) -> str:
+        """Assemble NOVA's daily briefing via registered workspace skills."""
+        return str(self.brain.skill_manager.execute_skill("briefing", "daily", None))
+
+    def get_integrations(self) -> dict:
+        """Return Gmail, Google Calendar, and Morning Briefing readiness status."""
+        email_skill = self.brain.skill_manager.get_skill("email")
+        auth = getattr(email_skill, "auth", None)
+        st = auth.status() if auth is not None else {}
+        st["auto_morning_briefing"] = bool(self.prefs.auto_morning_briefing)
+        st["briefing_hour"] = int(self.prefs.briefing_hour)
+        st["last_briefing_date"] = str(self.prefs.last_briefing_date or "")
+        return st
+
+    def connect_google(self) -> dict:
+        """Launch interactive local browser Google OAuth2 sign-in for Gmail & Calendar."""
+        email_skill = self.brain.skill_manager.get_skill("email")
+        auth = getattr(email_skill, "auth", None)
+        if auth is None:
+            raise ValueError("Google Workspace skill is not initialized.")
+        try:
+            auth.connect_interactive()
+        except Exception as error:
+            raise ValueError(str(error)) from None
+        self.last_status = "Google Gmail & Calendar connected."
+        self._notify_ui()
+        return self.get_integrations()
 
     def enable_phone_connect(self) -> str:
         """Turn on encrypted LAN access cleanly without disturbing desktop UI and return URL."""
@@ -407,6 +482,10 @@ class NovaZeroClickRuntime:
         if "auto_start_hands_free" in patch:
             self.prefs.auto_start_hands_free = bool(patch["auto_start_hands_free"])
             self.set_hands_free(self.prefs.auto_start_hands_free)
+        if "auto_morning_briefing" in patch:
+            self.prefs.auto_morning_briefing = bool(patch["auto_morning_briefing"])
+        if "briefing_hour" in patch and patch["briefing_hour"] is not None:
+            self.prefs.briefing_hour = max(0, min(23, int(patch["briefing_hour"])))
         if "auto_start_windows" in patch:
             self.prefs.auto_start_windows = bool(patch["auto_start_windows"])
             set_windows_startup(

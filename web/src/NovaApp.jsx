@@ -54,6 +54,21 @@ const STARTER_PROMPTS = [
     prompt: "read clipboard",
   },
   {
+    label: "Morning Briefing",
+    badge: "Jarvis",
+    prompt: "/briefing",
+  },
+  {
+    label: "Unread Emails",
+    badge: "Gmail",
+    prompt: "/email unread",
+  },
+  {
+    label: "Today's Schedule",
+    badge: "Calendar",
+    prompt: "/calendar today",
+  },
+  {
     label: "Saved Sessions",
     badge: "Memory",
     prompt: "/session list",
@@ -71,6 +86,9 @@ const STARTER_PROMPTS = [
 ];
 
 const SLASH_COMMANDS = [
+  { cmd: "/briefing", desc: "Morning weather, calendar, due reminders & Gmail inbox" },
+  { cmd: "/email ", desc: "Check Gmail (/email unread, search, draft, send confirm)" },
+  { cmd: "/calendar ", desc: "Schedule & free slots (/calendar today, upcoming, free, add)" },
   { cmd: "/see ", desc: "Capture screen and ask Vision AI" },
   { cmd: "/agent ", desc: "Stage an approval-gated multi-step plan" },
   { cmd: "/plan ", desc: "Draft a structured local plan" },
@@ -166,10 +184,62 @@ function extractWakeCommand(transcript) {
 
 function cleanTextForSpeech(text) {
   return String(text || "")
-    .replace(/```[\s\S]*?```/g, " Code block omitted. ")
+    .replace(/```[\s\S]*?```/g, " Code snippet omitted. ")
     .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/\*\*|__/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function splitSpeakableSentences(buffer, flush = false) {
+  if (!buffer) return { sentences: [], rest: "" };
+  const sentences = [];
+  let rest = buffer;
+  const regex = /^([\s\S]{12,}?(?:[.!?]+(?:\s+|$)|(?:\r?\n)+))/;
+  while (true) {
+    const match = rest.match(regex);
+    if (!match) break;
+    const cleaned = cleanTextForSpeech(match[1]);
+    if (cleaned) sentences.push(cleaned);
+    rest = rest.slice(match[1].length);
+  }
+  if (flush) {
+    const tail = cleanTextForSpeech(rest);
+    if (tail) sentences.push(tail);
+    rest = "";
+  }
+  return { sentences, rest };
+}
+
+function isBargeInStopPhrase(transcript) {
+  const norm = String(transcript || "")
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return new Set([
+    "stop",
+    "stop talking",
+    "stop speaking",
+    "quiet",
+    "be quiet",
+    "cancel",
+    "pause",
+    "nova stop",
+    "hey nova stop",
+    "ok nova stop",
+  ]).has(norm);
+}
+
+function isLikelyEcho(transcript, spokenText) {
+  const tWords = String(transcript || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim().split(/\s+/).filter(Boolean);
+  const sNorm = String(spokenText || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!sNorm || tWords.length < 3) return false;
+  return sNorm.includes(tWords.slice(0, 3).join(" "));
 }
 
 function formatFileSize(bytes) {
@@ -417,6 +487,9 @@ export default function NovaApp() {
   );
   const [healthInfo, setHealthInfo] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
+  const [integrationsInfo, setIntegrationsInfo] = useState(null);
+  const [integrationsLoading, setIntegrationsLoading] = useState(false);
+  const [briefingLoading, setBriefingLoading] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(
     () => localStorage.getItem("nova-push-alerts") === "true",
   );
@@ -432,6 +505,9 @@ export default function NovaApp() {
 
   const [speakReplies, setSpeakReplies] = useState(
     () => sessionStorage.getItem("nova-speak-replies") === "true",
+  );
+  const [voiceStyle, setVoiceStyle] = useState(
+    () => localStorage.getItem("nova-voice-style") || "en-GB-RyanNeural",
   );
   const [speaking, setSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
@@ -455,6 +531,11 @@ export default function NovaApp() {
   const videoRef = useRef(null);
   const cameraStreamRef = useRef(null);
   const streamMsgIdRef = useRef(null);
+  const audioElementRef = useRef(null);
+  const speechQueueRef = useRef([]);
+  const speechLoopActiveRef = useRef(false);
+  const speechGenerationRef = useRef(0);
+  const lastSpokenTextRef = useRef("");
 
   const normalizedUrl = useMemo(() => backendUrl.replace(/\/+$/, ""), [backendUrl]);
   const usingFirebase = authMode === "firebase" && firebaseConfigured;
@@ -572,21 +653,139 @@ export default function NovaApp() {
   }, [normalizedUrl]);
 
   const stopSpeaking = useCallback(() => {
+    speechGenerationRef.current += 1;
+    speechQueueRef.current.forEach((item) => {
+      try {
+        item.abortCtrl?.abort();
+      } catch {}
+    });
+    speechQueueRef.current = [];
+    speechLoopActiveRef.current = false;
+    lastSpokenTextRef.current = "";
+    if (audioElementRef.current) {
+      try {
+        audioElementRef.current.pause();
+        audioElementRef.current.src = "";
+      } catch {}
+      audioElementRef.current = null;
+    }
     if (speechSynthesisSupported) window.speechSynthesis.cancel();
     setSpeaking(false);
   }, []);
 
-  const speakText = useCallback((rawText) => {
-    if (!speechSynthesisSupported) return;
-    const spoken = cleanTextForSpeech(rawText);
-    if (!spoken) return;
-    window.speechSynthesis.cancel();
-    const utterance = new window.SpeechSynthesisUtterance(spoken);
-    utterance.onstart = () => setSpeaking(true);
-    utterance.onend = () => setSpeaking(false);
-    utterance.onerror = () => setSpeaking(false);
-    window.speechSynthesis.speak(utterance);
+  const pickNaturalBrowserVoice = useCallback(() => {
+    if (!speechSynthesisSupported) return null;
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    return (
+      voices.find((v) => /natural|neural/i.test(v.name) && /^en/i.test(v.lang)) ||
+      voices.find((v) => /google/i.test(v.name) && /^en/i.test(v.lang)) ||
+      voices.find((v) => /en-(gb|us|in)/i.test(v.lang)) ||
+      null
+    );
   }, []);
+
+  const speakViaBrowser = useCallback((sentence, gen) => new Promise((resolve) => {
+    if (!speechSynthesisSupported || gen !== speechGenerationRef.current) {
+      resolve();
+      return;
+    }
+    const utterance = new window.SpeechSynthesisUtterance(sentence);
+    const chosen = pickNaturalBrowserVoice();
+    if (chosen) utterance.voice = chosen;
+    utterance.rate = 1.04;
+    utterance.onend = () => resolve();
+    utterance.onerror = () => resolve();
+    window.speechSynthesis.speak(utterance);
+  }), [pickNaturalBrowserVoice]);
+
+  const runSpeechQueue = useCallback(async (gen) => {
+    if (speechLoopActiveRef.current) return;
+    speechLoopActiveRef.current = true;
+    setSpeaking(true);
+    try {
+      while (speechQueueRef.current.length > 0) {
+        if (gen !== speechGenerationRef.current) break;
+        const item = speechQueueRef.current.shift();
+        if (!item?.text) continue;
+        lastSpokenTextRef.current = item.text;
+        let playedAudio = false;
+        if (item.audioPromise) {
+          let objectUrl = "";
+          try {
+            objectUrl = await item.audioPromise;
+            if (gen !== speechGenerationRef.current) break;
+            if (objectUrl) {
+              await new Promise((resolve) => {
+                const audio = new Audio(objectUrl);
+                audioElementRef.current = audio;
+                const finish = () => {
+                  if (audioElementRef.current === audio) audioElementRef.current = null;
+                  URL.revokeObjectURL(objectUrl);
+                  resolve();
+                };
+                audio.onended = finish;
+                audio.onerror = finish;
+                audio.play().catch(finish);
+              });
+              playedAudio = true;
+            }
+          } catch {
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+          }
+        }
+        if (!playedAudio && gen === speechGenerationRef.current) {
+          await speakViaBrowser(item.text, gen);
+        }
+      }
+    } finally {
+      speechLoopActiveRef.current = false;
+      if (gen === speechGenerationRef.current) {
+        lastSpokenTextRef.current = "";
+        setSpeaking(false);
+      }
+    }
+  }, [speakViaBrowser]);
+
+  const enqueueSpeech = useCallback((rawText, { reset = false } = {}) => {
+    if (reset) stopSpeaking();
+    const cleaned = cleanTextForSpeech(rawText);
+    if (!cleaned) return;
+    const gen = speechGenerationRef.current;
+    const { sentences } = splitSpeakableSentences(cleaned, true);
+    const chunks = sentences.length ? sentences : [cleaned];
+
+    chunks.forEach((sentence) => {
+      let audioPromise = null;
+      let abortCtrl = null;
+      if (voiceStyle && voiceStyle !== "browser") {
+        abortCtrl = new AbortController();
+        audioPromise = (async () => {
+          const bearer = await getBearerToken();
+          if (!bearer || gen !== speechGenerationRef.current) return "";
+          const resp = await fetch(`${normalizedUrl}/voice/tts`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${bearer}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ text: sentence, voice: voiceStyle }),
+            signal: abortCtrl.signal,
+          });
+          if (!resp.ok) return "";
+          const blob = await resp.blob();
+          if (!blob.size || gen !== speechGenerationRef.current) return "";
+          return URL.createObjectURL(blob);
+        })().catch(() => "");
+      }
+      speechQueueRef.current.push({ text: sentence, audioPromise, abortCtrl });
+    });
+
+    runSpeechQueue(gen);
+  }, [getBearerToken, normalizedUrl, runSpeechQueue, stopSpeaking, voiceStyle]);
+
+  const speakText = useCallback((rawText) => {
+    enqueueSpeech(rawText, { reset: true });
+  }, [enqueueSpeech]);
 
   useEffect(() => () => stopSpeaking(), [stopSpeaking]);
 
@@ -684,6 +883,26 @@ export default function NovaApp() {
       // Optional desktop endpoint
     } finally {
       setHealthLoading(false);
+    }
+  }, [normalizedUrl, usingFirebase, getBearerToken]);
+
+  const refreshIntegrations = useCallback(async (bearerOverride = "") => {
+    if (usingFirebase) return;
+    try {
+      const bearer = bearerOverride || (await getBearerToken());
+      if (!bearer) return;
+      setIntegrationsLoading(true);
+      const response = await fetch(`${normalizedUrl}/desktop/integrations`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        cache: "no-store",
+      });
+      if (!response.ok) return;
+      const payload = await response.json();
+      setIntegrationsInfo(payload);
+    } catch {
+      // Optional desktop endpoint
+    } finally {
+      setIntegrationsLoading(false);
     }
   }, [normalizedUrl, usingFirebase, getBearerToken]);
 
@@ -1008,6 +1227,7 @@ export default function NovaApp() {
     setAgentsOpen(false);
     setSettingsOpen(true);
     refreshHealthInfo();
+    refreshIntegrations();
   }
 
   function closeSettings() {
@@ -1095,6 +1315,56 @@ export default function NovaApp() {
       setPhoneConnectOpen(false);
     } finally {
       setPhoneLoading(false);
+    }
+  }
+
+  async function triggerMorningBriefing() {
+    try {
+      const bearer = await getBearerToken();
+      if (!bearer) return;
+      setBriefingLoading(true);
+      const response = await fetch(`${normalizedUrl}/desktop/briefing`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        cache: "no-store",
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || "Could not load morning briefing.");
+      const briefingText = String(payload.briefing || "").trim();
+      if (briefingText) {
+        setMessages((prev) => [
+          ...prev,
+          { role: "user", text: "/briefing", time: timestamp() },
+          { role: "nova", text: briefingText, time: timestamp() },
+        ]);
+        if (speakReplies) speakText(briefingText);
+        setSettingsOpen(false);
+      }
+      setError("");
+    } catch (cause) {
+      setError(cause.message || "Could not run morning briefing.");
+    } finally {
+      setBriefingLoading(false);
+    }
+  }
+
+  async function connectGoogleWorkspace() {
+    try {
+      const bearer = await getBearerToken();
+      if (!bearer) return;
+      setIntegrationsLoading(true);
+      const response = await fetch(`${normalizedUrl}/desktop/integrations/google-connect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}` },
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || "Could not connect Google account.");
+      setIntegrationsInfo(payload);
+      setError("");
+      showNotice("Google Gmail & Calendar connected.");
+    } catch (cause) {
+      setError(cause.message || "Google connection failed.");
+    } finally {
+      setIntegrationsLoading(false);
     }
   }
 
@@ -1316,9 +1586,11 @@ export default function NovaApp() {
       }
 
       let streamedText = "";
+      let spokenCursor = "";
       let finalReply = "";
       let doneModel = "";
       let doneStopped = false;
+      if (speakReplies) stopSpeaking();
       const reader = response.body?.getReader?.();
       if (reader) {
         const decoder = new TextDecoder();
@@ -1337,6 +1609,12 @@ export default function NovaApp() {
                   const evt = JSON.parse(line);
                   if (evt.type === "token" && typeof evt.text === "string" && evt.text) {
                     streamedText += evt.text;
+                    if (speakReplies) {
+                      spokenCursor += evt.text;
+                      const ready = splitSpeakableSentences(spokenCursor, false);
+                      spokenCursor = ready.rest;
+                      ready.sentences.forEach((sentence) => enqueueSpeech(sentence));
+                    }
                     const snapshot = streamedText;
                     setMessages((items) =>
                       items.map((entry) =>
@@ -1399,7 +1677,14 @@ export default function NovaApp() {
             : entry,
         ),
       );
-      if (speakReplies && !doneStopped) speakText(resolvedReply);
+      if (speakReplies && !doneStopped) {
+        if (streamedText) {
+          const remaining = splitSpeakableSentences(spokenCursor, true);
+          remaining.sentences.forEach((sentence) => enqueueSpeech(sentence));
+        } else {
+          speakText(resolvedReply);
+        }
+      }
 
       refreshSessionInfo(bearer);
       refreshHistory(bearer);
@@ -1496,15 +1781,38 @@ export default function NovaApp() {
     let active = true;
     const recognition = new SpeechRecognitionApi();
     recognition.lang = navigator.language || "en-US";
-    recognition.interimResults = false;
+    recognition.interimResults = true;
     recognition.continuous = true;
 
     recognition.onresult = (event) => {
-      if (!active || speakingRef.current || thinkingRef.current) return;
+      if (!active) return;
       const latest = event.results[event.results.length - 1];
-      if (!latest?.isFinal) return;
-      const transcript = (latest[0]?.transcript || "").trim();
+      const transcript = (latest?.[0]?.transcript || "").trim();
       if (!transcript) return;
+
+      // True barge-in: stop speaking/thinking immediately on stop phrase or fresh wake command
+      if (speakingRef.current || thinkingRef.current) {
+        if (isBargeInStopPhrase(transcript)) {
+          stopSpeaking();
+          if (thinkingRef.current) stopResponseRef.current?.();
+          showNotice("Interrupted voice playback.");
+          return;
+        }
+        if (latest?.isFinal && !isLikelyEcho(transcript, lastSpokenTextRef.current)) {
+          const interruptWake = extractWakeCommand(transcript);
+          if (interruptWake) {
+            stopSpeaking();
+            if (thinkingRef.current) stopResponseRef.current?.();
+            awaitingWakeUntilRef.current = 0;
+            setTimeout(() => {
+              if (active) sendTextRef.current?.(interruptWake);
+            }, 90);
+          }
+        }
+        return;
+      }
+
+      if (!latest?.isFinal) return;
       const wakeCommand = extractWakeCommand(transcript);
       if (wakeCommand !== null) {
         if (wakeCommand) {
@@ -1552,7 +1860,7 @@ export default function NovaApp() {
       } catch {}
       handsFreeRecognitionRef.current = null;
     };
-  }, [handsFree, readyToChat, speakReplies, speakText]);
+  }, [handsFree, readyToChat, speakReplies, speakText, stopSpeaking]);
 
   function handleComposerKeyDown(event) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -1696,6 +2004,11 @@ export default function NovaApp() {
       },
     ];
     if (desktopStatus && !presentationMode) {
+      items.push({
+        title: "Morning Briefing",
+        hint: "Weather, today's schedule, due reminders & Gmail",
+        run: () => triggerMorningBriefing(),
+      });
       items.push({
         title: desktopStatus.ollama_running ? "Local AI Engine Running" : "Start Local AI Engine",
         hint: "Local AI daemon",
@@ -2941,6 +3254,123 @@ export default function NovaApp() {
                       <strong>Watchdog</strong>
                       <span>Recoveries: {healthInfo.auto_recoveries ?? 0}</span>
                     </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="health-card">
+              <div className="drawer-header" style={{ marginBottom: 0 }}>
+                <strong style={{ fontSize: "0.86rem" }}>Voice &amp; Neural Speech</strong>
+                <button
+                  type="button"
+                  className="btn-glass small"
+                  onClick={() => speakText("Hello! All NOVA neural voice systems are online and ready.")}
+                >
+                  Test Voice
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                <label htmlFor="voice-style-select" style={{ fontSize: "0.78rem", color: "var(--text-soft)" }}>
+                  Voice
+                </label>
+                <select
+                  id="voice-style-select"
+                  className="glass-input"
+                  style={{ flex: 1, minWidth: "170px" }}
+                  value={voiceStyle}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setVoiceStyle(next);
+                    localStorage.setItem("nova-voice-style", next);
+                  }}
+                >
+                  <option value="en-GB-RyanNeural">Jarvis UK — Ryan (Neural)</option>
+                  <option value="en-US-AndrewNeural">Studio US — Andrew (Neural)</option>
+                  <option value="en-US-AriaNeural">Natural US — Aria (Neural)</option>
+                  <option value="en-IN-PrabhatNeural">India EN — Prabhat (Neural)</option>
+                  <option value="en-IN-NeerjaNeural">India EN — Neerja (Neural)</option>
+                  <option value="browser">Browser Built-in (Offline)</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn-glass small"
+                  onClick={() => setSpeakReplies((v) => !v)}
+                >
+                  {speakReplies ? "Auto-Speak: On" : "Auto-Speak: Off"}
+                </button>
+              </div>
+            </div>
+
+            {!presentationMode && (
+              <div className="health-card">
+                <div className="drawer-header" style={{ marginBottom: 0 }}>
+                  <strong style={{ fontSize: "0.86rem" }}>Gmail, Calendar &amp; Briefing</strong>
+                  <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn-glass small"
+                      disabled={briefingLoading}
+                      onClick={triggerMorningBriefing}
+                    >
+                      {briefingLoading ? "Running..." : "Run Morning Briefing"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass small"
+                      disabled={integrationsLoading}
+                      onClick={connectGoogleWorkspace}
+                    >
+                      {integrationsLoading
+                        ? "Connecting..."
+                        : integrationsInfo?.google_connected
+                          ? "Reconnect Google"
+                          : "Connect Google"}
+                    </button>
+                  </div>
+                </div>
+                <div className="health-grid">
+                  <div className={`health-pill ${integrationsInfo?.email_ready ? "ok" : "warn"}`}>
+                    <strong>Gmail</strong>
+                    <span>
+                      {integrationsInfo?.google_connected
+                        ? "Google OAuth Connected"
+                        : integrationsInfo?.gmail_imap_configured
+                          ? "App Password IMAP Ready"
+                          : integrationsInfo?.google_oauth_client_configured
+                            ? "Ready to Sign In"
+                            : "Add OAuth client or .env IMAP"}
+                    </span>
+                  </div>
+                  <div className={`health-pill ${integrationsInfo?.calendar_ready ? "ok" : "warn"}`}>
+                    <strong>Calendar</strong>
+                    <span>
+                      {integrationsInfo?.google_connected
+                        ? "Google Calendar Synced"
+                        : integrationsInfo?.calendar_ics_configured
+                          ? "Private iCal + Local SQLite"
+                          : "Local SQLite Schedule"}
+                    </span>
+                  </div>
+                </div>
+                {desktopStatus && (
+                  <div className="setting-row" style={{ marginTop: "6px" }}>
+                    <div className="setting-copy">
+                      <strong>Daily Morning Briefing</strong>
+                      <span>
+                        Delivers weather, agenda, reminders &amp; unread inbox at{" "}
+                        {String(desktopStatus.briefing_hour ?? 8).padStart(2, "0")}:00
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`pill-switch ${desktopStatus.auto_morning_briefing ? "on" : ""}`}
+                      onClick={() =>
+                        updateDesktopSetting({
+                          auto_morning_briefing: !desktopStatus.auto_morning_briefing,
+                        })
+                      }
+                    />
                   </div>
                 )}
               </div>

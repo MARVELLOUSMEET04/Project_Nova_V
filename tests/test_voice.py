@@ -10,8 +10,10 @@ from app.speech.hands_free import HandsFreeListener
 from app.speech.voice_manager import (
     VoiceManager,
     VoiceUnavailableError,
+    clean_speech_text,
     extract_wake_command,
     pcm_rms,
+    split_speakable_sentences,
 )
 
 
@@ -199,6 +201,45 @@ class VoiceManagerTests(unittest.TestCase):
         # Speaking state pauses wake detection.
         listener.set_speaking(True)
         self.assertIsNone(listener.process_once())
+
+    def test_clean_speech_and_streamed_sentence_tts_and_barge_in(self):
+        cleaned = clean_speech_text("### Header\nUse `nova` **now**.\n```python\nx=1\n```\nCheck [docs](https://a.test).")
+        self.assertEqual(cleaned, "Header Use nova now. code snippet omitted. Check docs.")
+
+        s1, rem1 = split_speakable_sentences("All local systems are online now. Checking ")
+        self.assertEqual(s1, ["All local systems are online now."])
+        self.assertEqual(rem1, "Checking ")
+        s2, rem2 = split_speakable_sentences(rem1 + "calendar!", flush=True)
+        self.assertEqual(s2, ["Checking calendar!"])
+        self.assertEqual(rem2, "")
+
+        voice = VoiceManager()
+        spoken_sentences: list[str] = []
+        with patch.object(voice, "synthesize_speech_bytes", side_effect=VoiceUnavailableError("offline")):
+            with patch.object(VoiceManager, "speak", side_effect=lambda msg: spoken_sentences.append(msg)):
+                full_reply = voice.speak_stream(
+                    iter([
+                        {"type": "token", "text": "Good morning, Sir. "},
+                        {"type": "token", "text": "Battery is full."},
+                        {"type": "done", "reply": "Good morning, Sir. Battery is full."},
+                    ])
+                )
+        self.assertEqual(full_reply, "Good morning, Sir. Battery is full.")
+        self.assertEqual(spoken_sentences, ["Good morning, Sir.", "Battery is full."])
+
+        # Verify interruptible barge-in stops speaking & triggers callback
+        barge_calls: list[bool] = []
+        mock_voice = Mock()
+        mock_voice.detect_speech_burst.return_value = True
+        barge_listener = HandsFreeListener(
+            voice=mock_voice,
+            on_command=lambda _c: None,
+            on_barge_in=lambda: barge_calls.append(True),
+        )
+        barge_listener.set_speaking(True)
+        self.assertTrue(barge_listener._monitor_barge_in())
+        mock_voice.stop_speaking.assert_called_once_with()
+        self.assertEqual(barge_calls, [True])
 
 
 if __name__ == "__main__":

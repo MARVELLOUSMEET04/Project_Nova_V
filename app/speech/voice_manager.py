@@ -1,11 +1,17 @@
-"""Local, opt-in speech input and output for NOVA."""
+"""Local, opt-in speech input and natural neural/offline voice output for NOVA."""
 
+import asyncio
+from collections.abc import Iterator
+import ctypes
 import json
 import math
 import os
 from pathlib import Path
 import re
 import struct
+import tempfile
+import threading
+import time
 
 from app.utils.paths import get_app_root
 
@@ -15,6 +21,65 @@ class VoiceUnavailableError(RuntimeError):
 
 
 DEFAULT_WAKE_WORDS = ("hey nova", "ok nova", "nova")
+DEFAULT_NEURAL_VOICE = "en-GB-RyanNeural"
+NEURAL_VOICE_ALIASES = {
+    "jarvis": "en-GB-RyanNeural",
+    "ryan": "en-GB-RyanNeural",
+    "andrew": "en-US-AndrewNeural",
+    "aria": "en-US-AriaNeural",
+    "guy": "en-US-GuyNeural",
+    "prabhat": "en-IN-PrabhatNeural",
+    "neerja": "en-IN-NeerjaNeural",
+}
+ALLOWED_NEURAL_VOICES = frozenset(
+    {
+        "en-GB-RyanNeural",
+        "en-GB-SoniaNeural",
+        "en-US-AndrewNeural",
+        "en-US-AriaNeural",
+        "en-US-GuyNeural",
+        "en-US-JennyNeural",
+        "en-IN-PrabhatNeural",
+        "en-IN-NeerjaNeural",
+    }
+)
+
+
+def clean_speech_text(text: str) -> str:
+    """Convert markdown/code-formatted replies into clean conversational prose for TTS."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"```[\s\S]*?```", " code snippet omitted. ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = cleaned.replace("**", "").replace("__", "")
+    return " ".join(cleaned.split()).strip()
+
+
+def split_speakable_sentences(buffer: str, *, flush: bool = False) -> tuple[list[str], str]:
+    """Split accumulated streamed text into complete natural sentences for low-latency TTS."""
+    if not buffer:
+        return [], ""
+    sentences: list[str] = []
+    remaining = buffer
+    pattern = re.compile(r"(.{12,}?(?:[.!?]+(?:\s+|$)|(?:\r?\n)+))", re.DOTALL)
+    while True:
+        match = pattern.match(remaining)
+        if not match:
+            break
+        piece = clean_speech_text(match.group(1))
+        if piece:
+            sentences.append(piece)
+        remaining = remaining[match.end():]
+    if flush:
+        tail = clean_speech_text(remaining)
+        if tail:
+            sentences.append(tail)
+        remaining = ""
+    return sentences, remaining
 
 
 def extract_wake_command(
@@ -75,10 +140,29 @@ class VoiceManager:
         )
         self.engine = (engine or os.getenv("NOVA_STT_ENGINE", "vosk")).strip().lower()
         self.whisper_model_name = os.getenv("NOVA_WHISPER_MODEL", "base.en").strip()
+        self.tts_voice = self.resolve_voice_name(os.getenv("NOVA_TTS_VOICE", DEFAULT_NEURAL_VOICE))
+        self.tts_engine = os.getenv("NOVA_TTS_ENGINE", "auto").strip().lower() or "auto"
         self._whisper_model = None
         self._vosk_model = None
+        self._speak_stop_event = threading.Event()
+        self._speak_lock = threading.Lock()
         if not 1 <= self.duration <= 30:
             raise ValueError("NOVA_VOICE_RECORD_SECONDS must be between 1 and 30.")
+
+    @staticmethod
+    def resolve_voice_name(voice: str | None) -> str:
+        raw = str(voice or DEFAULT_NEURAL_VOICE).strip()
+        if not raw:
+            return DEFAULT_NEURAL_VOICE
+        mapped = NEURAL_VOICE_ALIASES.get(raw.lower(), raw)
+        return mapped if mapped in ALLOWED_NEURAL_VOICES else DEFAULT_NEURAL_VOICE
+
+    def stop_speaking(self) -> None:
+        """Interrupt active speech synthesis/playback cleanly."""
+        self._speak_stop_event.set()
+
+    def is_speaking_stopped(self) -> bool:
+        return self._speak_stop_event.is_set()
 
     @staticmethod
     def list_input_devices() -> list[tuple[int, str]]:
@@ -291,6 +375,182 @@ class VoiceManager:
         except Exception as error:
             raise VoiceUnavailableError(f"Microphone capture failed: {error}") from error
         return b"".join(chunks) if heard_speech else b""
+
+    def detect_speech_burst(
+        self,
+        threshold: float = 1600.0,
+        max_seconds: float = 0.5,
+        consecutive_blocks: int = 2,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Sample short mic blocks to detect user speech interruption (barge-in)."""
+        try:
+            import sounddevice as audio
+        except ImportError:
+            return False
+
+        block_frames = self.sample_rate // 10  # 100 ms blocks
+        max_blocks = max(1, int(round(max_seconds * 10)))
+        hits = 0
+        try:
+            with audio.RawInputStream(
+                samplerate=self.sample_rate,
+                blocksize=block_frames,
+                channels=1,
+                dtype="int16",
+                device=self.input_device,
+            ) as stream:
+                for _ in range(max_blocks):
+                    if stop_event is not None and stop_event.is_set():
+                        return False
+                    raw_bytes, _overflowed = stream.read(block_frames)
+                    if pcm_rms(bytes(raw_bytes)) >= threshold:
+                        hits += 1
+                        if hits >= consecutive_blocks:
+                            return True
+                    else:
+                        hits = 0
+        except Exception:
+            return False
+        return False
+
+    def synthesize_speech_bytes(self, text: str, voice: str | None = None) -> bytes:
+        """Synthesize natural neural MP3 speech audio using edge-tts."""
+        cleaned = clean_speech_text(text)
+        if not cleaned:
+            raise VoiceUnavailableError("Speech text must not be empty.")
+        if len(cleaned) > 1800:
+            cleaned = cleaned[:1797] + "..."
+        chosen_voice = self.resolve_voice_name(voice or self.tts_voice)
+        try:
+            import edge_tts
+        except ImportError as error:
+            raise VoiceUnavailableError("Neural TTS requires `edge-tts`.") from error
+
+        async def _gather() -> bytes:
+            communicate = edge_tts.Communicate(cleaned, chosen_voice)
+            audio_parts: list[bytes] = []
+            async for item in communicate.stream():
+                if item.get("type") == "audio" and item.get("data"):
+                    audio_parts.append(bytes(item["data"]))
+            return b"".join(audio_parts)
+
+        try:
+            audio_bytes = asyncio.run(_gather())
+        except Exception as error:
+            raise VoiceUnavailableError(f"Neural TTS failed: {error}") from error
+        if not audio_bytes:
+            raise VoiceUnavailableError("Neural TTS returned no audio.")
+        return audio_bytes
+
+    def play_mp3_bytes_interruptible(
+        self,
+        mp3_bytes: bytes,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Play synthesized MP3 bytes via Windows MCI with instant stop/barge-in."""
+        if not mp3_bytes:
+            return
+        if os.name != "nt":
+            raise VoiceUnavailableError("Windows MCI playback is only available on Windows.")
+
+        temp_file = tempfile.NamedTemporaryFile(prefix="nova_tts_", suffix=".mp3", delete=False)
+        temp_path = Path(temp_file.name)
+        alias = f"nova_tts_{int(time.monotonic() * 1000)}_{os.getpid()}"
+        winmm = ctypes.windll.winmm
+        mci = winmm.mciSendStringW
+
+        def _cmd(text_cmd: str) -> tuple[int, str]:
+            buf = ctypes.create_unicode_buffer(128)
+            code = mci(text_cmd, buf, 128, 0)
+            return int(code), buf.value.strip().lower()
+
+        try:
+            temp_file.write(mp3_bytes)
+            temp_file.close()
+            code, _ = _cmd(f'open "{temp_path}" type mpegvideo alias {alias}')
+            if code != 0:
+                raise VoiceUnavailableError(f"Audio player could not open TTS stream (code {code}).")
+            _cmd(f"play {alias}")
+            while True:
+                if self._speak_stop_event.is_set() or (stop_event is not None and stop_event.is_set()):
+                    _cmd(f"stop {alias}")
+                    break
+                rc, status = _cmd(f"status {alias} mode")
+                if rc != 0 or status in {"stopped", ""}:
+                    break
+                time.sleep(0.04)
+        finally:
+            try:
+                _cmd(f"stop {alias}")
+                _cmd(f"close {alias}")
+            except Exception:
+                pass
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def speak_reply(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        allow_fallback: bool = True,
+    ) -> None:
+        """Speak text with natural neural voice and instant stop, falling back to local SAPI."""
+        cleaned = clean_speech_text(text)
+        if not cleaned:
+            return
+        with self._speak_lock:
+            self._speak_stop_event.clear()
+            chunks, _rest = split_speakable_sentences(cleaned, flush=True)
+            if not chunks:
+                chunks = [cleaned]
+            for sentence in chunks:
+                if self._speak_stop_event.is_set():
+                    break
+                if self.tts_engine in {"auto", "neural"}:
+                    try:
+                        mp3_data = self.synthesize_speech_bytes(sentence, voice=voice)
+                        if self._speak_stop_event.is_set():
+                            break
+                        self.play_mp3_bytes_interruptible(mp3_data)
+                        continue
+                    except VoiceUnavailableError:
+                        if not allow_fallback:
+                            raise
+                self.speak(sentence)
+
+    def speak_stream(self, event_iter: Iterator[dict[str, object]], *, voice: str | None = None) -> str:
+        """Speak complete sentences while an assistant response is still streaming."""
+        self._speak_stop_event.clear()
+        buffer = ""
+        collected: list[str] = []
+        for event in event_iter:
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "token":
+                delta = str(event.get("text") or "")
+                if delta:
+                    collected.append(delta)
+                    buffer += delta
+                    if not self._speak_stop_event.is_set():
+                        ready, buffer = split_speakable_sentences(buffer, flush=False)
+                        for sentence in ready:
+                            if self._speak_stop_event.is_set():
+                                break
+                            self.speak_reply(sentence, voice=voice)
+            elif event.get("type") == "done":
+                reply_text = str(event.get("reply") or "".join(collected))
+                if not self._speak_stop_event.is_set() and buffer.strip():
+                    ready, _ = split_speakable_sentences(buffer, flush=True)
+                    for sentence in ready:
+                        if self._speak_stop_event.is_set():
+                            break
+                        self.speak_reply(sentence, voice=voice)
+                return reply_text
+        return "".join(collected)
 
     @staticmethod
     def speak(text: str) -> None:

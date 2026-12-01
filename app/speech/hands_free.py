@@ -21,6 +21,7 @@ class HandsFreeListener:
         on_command: Callable[[str], None],
         on_error: Callable[[str], None] | None = None,
         on_wake: Callable[[], None] | None = None,
+        on_barge_in: Callable[[], None] | None = None,
         wake_window_seconds: int = 3,
         pause_seconds: float = 0.25,
     ):
@@ -28,6 +29,7 @@ class HandsFreeListener:
         self.on_command = on_command
         self.on_error = on_error
         self.on_wake = on_wake
+        self.on_barge_in = on_barge_in
         self.wake_window_seconds = max(1, min(int(wake_window_seconds), 8))
         self.pause_seconds = max(0.05, float(pause_seconds))
         self._stop_event = threading.Event()
@@ -106,9 +108,29 @@ class HandsFreeListener:
             return command.strip()
         return None
 
+    def _monitor_barge_in(self) -> bool:
+        """Interrupt active speech if sustained user speech is detected during playback."""
+        detector = getattr(self.voice, "detect_speech_burst", None)
+        if not callable(detector):
+            return False
+        if not detector(stop_event=self._stop_event):
+            return False
+        stopper = getattr(self.voice, "stop_speaking", None)
+        if callable(stopper):
+            stopper()
+        self.set_speaking(False)
+        if self.on_barge_in is not None:
+            try:
+                self.on_barge_in()
+            except Exception:
+                pass
+        return True
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             if self._speaking_event.is_set():
+                if self.on_barge_in is not None and self._monitor_barge_in():
+                    continue
                 if self._stop_event.wait(self.pause_seconds):
                     break
                 continue

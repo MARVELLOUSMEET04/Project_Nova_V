@@ -260,7 +260,10 @@ class RuntimeSession:
         if listener is not None:
             listener.set_speaking(True)
         try:
-            self.voice.speak(text)
+            if type(self.voice) is VoiceManager:
+                self.voice.speak_reply(text)
+            else:
+                self.voice.speak(text)
         except VoiceUnavailableError as error:
             self.voice_replies_enabled = False
             return str(error)

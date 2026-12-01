@@ -454,6 +454,125 @@ def _build_action_specs() -> dict[str, ActionSpec]:
             validate=lambda a: {"urls": _require_non_empty_str(a, "urls", 4096)},
             run=lambda sm, a: str(sm.execute_skill("web_reader", "verify", a["urls"])),
         ),
+        ActionSpec(
+            name="email.inbox",
+            skill="email",
+            risk="read",
+            description='Read recent or unread emails from Gmail. args: {"mode": "unread"|"inbox", "query": ""}',
+            validate=lambda a: {
+                "mode": str(a.get("mode", "unread")).strip().lower() or "unread",
+                "query": str(a.get("query", "")).strip()[:200],
+            },
+            run=lambda sm, a: str(
+                sm.execute_skill(
+                    "email",
+                    "search" if a["query"] else ("inbox" if a["mode"] == "inbox" else "unread"),
+                    a["query"] or None,
+                )
+            ),
+        ),
+        ActionSpec(
+            name="email.send",
+            skill="email",
+            risk="pc",
+            description='Send an email via Gmail (confirmation required). args: {"to": "user@example.com", "subject": "...", "body": "..."}',
+            validate=lambda a: {
+                "to": _require_non_empty_str(a, "to", 254),
+                "subject": _require_non_empty_str(a, "subject", 240),
+                "body": _require_non_empty_str(a, "body", 4000),
+            },
+            run=lambda sm, a: str(
+                sm.execute_skill(
+                    "email",
+                    "send_approved",
+                    (a["to"], a["subject"], a["body"]),
+                )
+            ),
+        ),
+        ActionSpec(
+            name="calendar.today",
+            skill="calendar",
+            risk="read",
+            description='Check today\'s or upcoming calendar schedule. args: {"mode": "today"|"upcoming"|"free"}',
+            validate=lambda a: {
+                "mode": str(a.get("mode", "today")).strip().lower()
+                if str(a.get("mode", "today")).strip().lower() in {"today", "upcoming", "free"}
+                else "today"
+            },
+            run=lambda sm, a: str(sm.execute_skill("calendar", a["mode"], None)),
+        ),
+        ActionSpec(
+            name="calendar.create",
+            skill="calendar",
+            risk="write",
+            description='Create a local calendar event. args: {"spec": "Team Sync | 2026-12-05 15:00 | 30m"}',
+            validate=lambda a: {"spec": _require_non_empty_str(a, "spec", 300)},
+            run=lambda sm, a: str(sm.execute_skill("calendar", "create", a["spec"])),
+        ),
+        ActionSpec(
+            name="briefing.daily",
+            skill="briefing",
+            risk="read",
+            description="Generate NOVA's daily Jarvis morning briefing (weather, schedule, inbox, reminders). args: {}",
+            validate=lambda a: {},
+            run=lambda sm, a: str(sm.execute_skill("briefing", "daily", None)),
+        ),
+        ActionSpec(
+            name="system_info.battery",
+            skill="system_info",
+            risk="read",
+            description="Check PC battery level and charging status. args: {}",
+            validate=_require_empty_args,
+            run=lambda sm, _a: str(sm.execute_skill("system_info", "battery")),
+        ),
+        ActionSpec(
+            name="system_info.windows",
+            skill="system_info",
+            risk="read",
+            description="Inspect active and open Windows applications. args: {}",
+            validate=_require_empty_args,
+            run=lambda sm, _a: str(sm.execute_skill("system_info", "windows")),
+        ),
+        ActionSpec(
+            name="system_info.network",
+            skill="system_info",
+            risk="read",
+            description="Check current Wi-Fi network connection status. args: {}",
+            validate=_require_empty_args,
+            run=lambda sm, _a: str(sm.execute_skill("system_info", "network")),
+        ),
+        ActionSpec(
+            name="system_control.brightness",
+            skill="system_control",
+            risk="pc",
+            description='Set screen brightness (5-100). args: {"level": 70}',
+            validate=lambda a: {"level": max(5, min(int(a.get("level", 70)), 100))},
+            run=lambda sm, a: str(sm.execute_skill("system_control", "brightness_set", a["level"])),
+        ),
+        ActionSpec(
+            name="system_control.focus_window",
+            skill="system_control",
+            risk="pc",
+            description='Focus an open desktop window by title substring. args: {"title": "Visual Studio Code"}',
+            validate=lambda a: {"title": _require_non_empty_str(a, "title", 120)},
+            run=lambda sm, a: str(sm.execute_skill("system_control", "focus_window", a["title"])),
+        ),
+        ActionSpec(
+            name="system_control.minimize_all",
+            skill="system_control",
+            risk="pc",
+            description="Minimize all open desktop windows to show the desktop. args: {}",
+            validate=_require_empty_args,
+            run=lambda sm, _a: str(sm.execute_skill("system_control", "minimize_all")),
+        ),
+        ActionSpec(
+            name="system_control.settings",
+            skill="system_control",
+            risk="pc",
+            description='Open a Windows Settings page (wifi, bluetooth, display, sound, power). args: {"page": "wifi"}',
+            validate=lambda a: {"page": _require_non_empty_str(a, "page", 32).lower()},
+            run=lambda sm, a: str(sm.execute_skill("system_control", "open_settings", a["page"])),
+        ),
     ]
     return {spec.name: spec for spec in specs}
 

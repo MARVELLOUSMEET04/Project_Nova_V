@@ -38,6 +38,8 @@ hiddenimports = [
     "pypdf",
     "PIL.Image",
     "PIL.ImageGrab",
+    "edge_tts",
+    "aiohttp",
 ]
 
 for pkg in ("webview", "pythonnet", "clr_loader", "vosk", "sounddevice"):

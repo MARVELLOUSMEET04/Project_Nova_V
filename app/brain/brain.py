@@ -2,24 +2,37 @@ from collections.abc import Iterator
 import os
 import queue
 import threading
+from typing import Any
 
 from ollama import RequestError, ResponseError, chat
 import re
 
 from app.brain.prompts import SYSTEM_PROMPT
+from app.brain.tool_router import (
+    MAX_TOOL_ROUNDS,
+    OLLAMA_TOOL_DEFS,
+    TOOL_PROMPT_INSTRUCTIONS,
+    execute_tool_call,
+    extract_tool_calls,
+    should_enable_tools,
+)
 from app.agents.executor import TaskExecutor
 from app.agents.planner import PlannerAgent
 from app.api.file_share import FileShareManager
 from app.brain.providers import GeminiProvider, GeminiProviderError
 from app.controllers.pc_controller import PcController
+from app.skills.briefing_skill import BriefingSkill
+from app.skills.calendar_skill import CalendarSkill
 from app.skills.clipboard_skill import ClipboardSkill
 from app.skills.coding_skill import CodingSkill
 from app.skills.computer_skill import ComputerSkill
 from app.skills.calculator_skill import CalculatorSkill
 from app.skills.date_skill import DateSkill
+from app.skills.email_skill import EmailSkill
 from app.skills.file_editor_skill import FileEditorSkill
 from app.skills.file_search_skill import FileSearchSkill
 from app.skills.file_share_skill import FileShareSkill
+from app.skills.google_workspace import GoogleWorkspaceAuth
 from app.skills.project_skill import ProjectSkill
 from app.skills.skill_manager import SkillManager
 from app.skills.system_control_skill import SystemControlSkill
@@ -73,6 +86,8 @@ class Brain:
         conversation_store: ConversationStore | None = None,
         file_share_manager: FileShareManager | None = None,
         project_store_path=None,
+        calendar_db_path=None,
+        google_data_dir=None,
     ):
         """
         Initialize the Brain with the AI model to use.
@@ -176,6 +191,24 @@ class Brain:
             self.skill_manager.register_skill("web_reader", WebReaderSkill())
         if "knowledge" not in self.skill_manager.list_skills():
             self.skill_manager.register_skill("knowledge", KnowledgeSkill(knowledge_base))
+        google_auth = GoogleWorkspaceAuth(data_dir=google_data_dir)
+        if "email" not in self.skill_manager.list_skills():
+            self.skill_manager.register_skill("email", EmailSkill(auth=google_auth))
+        if "calendar" not in self.skill_manager.list_skills():
+            self.skill_manager.register_skill(
+                "calendar",
+                CalendarSkill(database_path=calendar_db_path, auth=google_auth),
+            )
+        if "briefing" not in self.skill_manager.list_skills():
+            self.skill_manager.register_skill(
+                "briefing",
+                BriefingSkill(
+                    calendar_skill=self.skill_manager.get_skill("calendar"),
+                    email_skill=self.skill_manager.get_skill("email"),
+                    weather_skill=self.skill_manager.get_skill("weather"),
+                    reminders_skill=self.skill_manager.get_skill("reminders"),
+                ),
+            )
 
     @staticmethod
     def _is_time_request(message: str) -> bool:
@@ -1053,6 +1086,43 @@ class Brain:
             return "media_prev", None
         if normalized in {"lock pc", "lock my pc", "lock computer", "lock screen", "lock laptop"}:
             return "lock_pc", None
+        if normalized in {"brightness up", "turn up brightness", "turn up the brightness", "increase brightness", "brighter"}:
+            return "brightness_up", 15
+        if normalized in {
+            "brightness down",
+            "turn down brightness",
+            "turn down the brightness",
+            "decrease brightness",
+            "lower brightness",
+            "dim screen",
+            "dim the screen",
+            "darker",
+        }:
+            return "brightness_down", 15
+        bright_match = re.fullmatch(
+            r"(?:set|change)?\s*(?:screen\s+)?brightness(?:\s+to)?\s+(\d{1,3})\s*%?",
+            normalized,
+        )
+        if bright_match:
+            return "brightness_set", int(bright_match.group(1))
+        if normalized in {"minimize all", "minimize all windows", "minimize windows", "show desktop", "hide all windows"}:
+            return "minimize_all", None
+        settings_match = re.fullmatch(
+            r"(?:open\s+)?(?:windows\s+)?(wifi|wi-fi|network|bluetooth|display|sound|audio|power|battery)\s+settings",
+            normalized,
+        )
+        if settings_match:
+            page = settings_match.group(1).replace("-", "")
+            return "open_settings", page
+        focus_match = re.fullmatch(
+            r"(?:focus|switch to|bring up)\s+(?:window\s+)?(.+)",
+            message.strip(),
+            re.IGNORECASE,
+        )
+        if focus_match and " and " not in normalized:
+            target = focus_match.group(1).strip().rstrip(" .?!")
+            if target.lower() not in {"local", "ollama", "cloud", "gemini", "dark", "light", "dark mode", "light mode"}:
+                return "focus_window", target
         return None
 
     def _handle_vision_command(self, message: str) -> str | None:
@@ -1153,6 +1223,121 @@ class Brain:
                 )
             except (OSError, ValueError) as error:
                 return str(error)
+
+        return None
+
+    def _handle_workspace_command(self, message: str) -> str | None:
+        normalized = message.strip()
+        lowered = " ".join(normalized.lower().replace("’", "'").split())
+        if not lowered:
+            return None
+
+        # Slash commands take strict priority.
+        if lowered == "/briefing" or lowered.startswith("/briefing "):
+            city = normalized[len("/briefing"):].strip() or None
+            return str(self.skill_manager.execute_skill("briefing", "daily", city))
+
+        if lowered == "/email" or lowered.startswith("/email "):
+            rest = normalized[len("/email"):].strip()
+            rest_lower = rest.lower()
+            if not rest or rest_lower == "unread":
+                return str(self.skill_manager.execute_skill("email", "unread"))
+            if rest_lower == "inbox":
+                return str(self.skill_manager.execute_skill("email", "inbox"))
+            if rest_lower.startswith("search "):
+                query = rest[7:].strip()
+                try:
+                    return str(self.skill_manager.execute_skill("email", "search", query))
+                except ValueError as error:
+                    return str(error)
+            if rest_lower.startswith("draft "):
+                payload = rest[6:].strip()
+                parts = [part.strip() for part in payload.split("|")]
+                if len(parts) < 3:
+                    return "Use `/email draft <to> | <subject> | <body>`."
+                try:
+                    return str(
+                        self.skill_manager.execute_skill(
+                            "email",
+                            "draft",
+                            (parts[0], parts[1], " | ".join(parts[2:])),
+                        )
+                    )
+                except ValueError as error:
+                    return str(error)
+            if rest_lower in {"send confirm", "confirm", "confirm send"}:
+                return str(self.skill_manager.execute_skill("email", "confirm_send"))
+            if rest_lower.startswith("send"):
+                return (
+                    "For safety, stage an email first with `/email draft <to> | <subject> | <body>`, "
+                    "then confirm with `/email send confirm`."
+                )
+            if rest_lower == "cancel":
+                return str(self.skill_manager.execute_skill("email", "cancel"))
+            return "Supported email commands: `/email`, `/email inbox`, `/email search <query>`, `/email draft <to> | <subject> | <body>`, `/email send confirm`, `/email cancel`."
+
+        if lowered == "/calendar" or lowered.startswith("/calendar "):
+            rest = normalized[len("/calendar"):].strip()
+            rest_lower = rest.lower()
+            if not rest or rest_lower == "today":
+                return str(self.skill_manager.execute_skill("calendar", "today"))
+            if rest_lower in {"upcoming", "week", "list"}:
+                return str(self.skill_manager.execute_skill("calendar", "upcoming"))
+            if rest_lower in {"free", "open", "slots"}:
+                return str(self.skill_manager.execute_skill("calendar", "free"))
+            if rest_lower.startswith("add ") or rest_lower.startswith("create "):
+                spec = rest.split(None, 1)[1].strip() if " " in rest else ""
+                try:
+                    return str(self.skill_manager.execute_skill("calendar", "create", spec))
+                except ValueError as error:
+                    return str(error)
+            return "Supported calendar commands: `/calendar`, `/calendar upcoming`, `/calendar free`, `/calendar add <title> | <YYYY-MM-DD HH:MM> [| 30m]`."
+
+        # Natural single-intent queries (yield compound 'and ...' requests to the LLM tool router).
+        has_compound_joiner = " and " in lowered and not any(
+            phrase in lowered for phrase in ("email and", "calendar and", "inbox and")
+        )
+        if has_compound_joiner:
+            return None
+
+        briefing_match = re.fullmatch(
+            r"(?:give me |show |run |start )?(?:my |today'?s )?(?:morning |daily |jarvis )?briefing(?:\s+(?:for|in)\s+(.+))?[?!.]*",
+            lowered,
+        )
+        if briefing_match:
+            city = (briefing_match.group(1) or "").strip() or None
+            return str(self.skill_manager.execute_skill("briefing", "daily", city))
+
+        if re.fullmatch(
+            r"(?:check |show |read |open )?(?:my )?(?:unread )?(?:emails?|inbox|gmail)[?!.]*|(?:any )?unread emails?[?!.]*|what(?:'s| is) in my (?:inbox|emails?)[?!.]*",
+            lowered,
+        ):
+            mode = "inbox" if "inbox" in lowered and "unread" not in lowered else "unread"
+            return str(self.skill_manager.execute_skill("email", mode))
+
+        search_mail = re.fullmatch(
+            r"search (?:my )?(?:emails?|inbox|gmail) for (.+)",
+            normalized,
+            re.IGNORECASE,
+        )
+        if search_mail:
+            try:
+                return str(self.skill_manager.execute_skill("email", "search", search_mail.group(1).strip()))
+            except ValueError as error:
+                return str(error)
+
+        if re.fullmatch(
+            r"(?:when am i|am i|what time am i) free(?: today)?[?!.]*|(?:my )?(?:free|open) (?:time )?slots?(?: today)?[?!.]*",
+            lowered,
+        ):
+            return str(self.skill_manager.execute_skill("calendar", "free"))
+
+        if re.fullmatch(
+            r"(?:what(?:'s| is) on |check |show |list )?(?:my )?(?:today'?s |this week'?s |upcoming )?(?:calendar|schedule|meetings|events)(?: today| this week)?[?!.]*",
+            lowered,
+        ):
+            mode = "upcoming" if any(word in lowered for word in ("upcoming", "week")) else "today"
+            return str(self.skill_manager.execute_skill("calendar", mode))
 
         return None
 
@@ -1326,6 +1511,47 @@ class Brain:
         ) is not None or message.strip().lower() in {
             "system info", "pc info", "computer specs", "my computer specs"
         }
+
+    @classmethod
+    def _get_system_info_action(cls, message: str) -> str | None:
+        normalized = " ".join(message.strip().lower().replace("’", "'").split()).rstrip(" ?.")
+        if not normalized or " and " in normalized:
+            return None
+        if cls._is_system_info_request(message):
+            return "summary"
+        if normalized in {
+            "battery",
+            "battery level",
+            "battery status",
+            "battery percentage",
+            "check battery",
+            "check my battery",
+            "how much battery",
+            "how much battery do i have",
+            "am i charging",
+            "power status",
+        }:
+            return "battery"
+        if normalized in {
+            "open windows",
+            "list open windows",
+            "what windows are open",
+            "what apps are open",
+            "active window",
+            "current window",
+            "what window is active",
+        }:
+            return "windows"
+        if normalized in {
+            "wifi status",
+            "wi-fi status",
+            "check wifi",
+            "check my wifi",
+            "network status",
+            "what wifi am i connected to",
+        }:
+            return "network"
+        return None
 
     def set_model(self, model: str) -> None:
         """Switch the model used for the active provider (or named provider family)."""
@@ -1559,8 +1785,14 @@ class Brain:
             self._record_turn(user_message, reply)
             return reply
 
-        if self._is_system_info_request(message):
-            reply = self.skill_manager.execute_skill("system_info")
+        workspace_reply = self._handle_workspace_command(message)
+        if workspace_reply is not None:
+            self._record_turn(user_message, workspace_reply)
+            return workspace_reply
+
+        sys_info_action = self._get_system_info_action(message)
+        if sys_info_action is not None:
+            reply = self.skill_manager.execute_skill("system_info", sys_info_action)
             self._record_turn(user_message, reply)
             return reply
 
@@ -1756,7 +1988,10 @@ class Brain:
             self._record_turn(user_message, reply)
             return reply
 
-        reply = self._generate_with_fallback(request_messages)
+        if should_enable_tools(message):
+            reply = self._generate_with_tools(request_messages, message)
+        else:
+            reply = self._generate_with_fallback(request_messages)
 
         self._record_turn(user_message, reply)
         return reply
@@ -1883,6 +2118,151 @@ class Brain:
                 if stream_q is not None and reply:
                     stream_q.put({"type": "token", "text": reply})
                 return reply
+            except OLLAMA_TRANSPORT_ERRORS:
+                failures.append(
+                    "Ollama: I can't connect to the Ollama service. Start the Ollama app or service, then try again."
+                )
+            except ResponseError as error:
+                if error.status_code == 404 or "not found" in error.error.lower():
+                    failures.append(
+                        f"Ollama: model '{self.model}' is missing; install it with "
+                        f"`ollama pull {self.model}`."
+                    )
+                else:
+                    failures.append(f"Ollama: request failed: {error.error}")
+            except RequestError as error:
+                failures.append(f"Ollama: Ollama rejected that request: {error.error}")
+            except GeminiProviderError as error:
+                failures.append(f"Gemini: {error}")
+
+        if len(failures) == 1:
+            return "AI provider failed. " + failures[0]
+        return "Both AI providers failed. " + " ".join(failures)
+
+    def _generate_with_tools(
+        self,
+        messages: list[dict[str, str]],
+        user_text: str,
+    ) -> str:
+        """Run bounded native/JSON multi-tool calling before synthesizing the final response."""
+        effective_system_prompt = f"{SYSTEM_PROMPT}\n\n{TOOL_PROMPT_INSTRUCTIONS}"
+        memory_context = self._build_memory_context(user_text)
+        if memory_context:
+            effective_system_prompt = f"{effective_system_prompt}\n\n{memory_context}"
+
+        providers = [self.primary_provider]
+        if self.fallback_provider:
+            providers.append(self.fallback_provider)
+
+        stream_q = self._active_stream_queue
+        failures: list[str] = []
+        for provider in providers:
+            if self._is_stopped():
+                return "Response stopped."
+            try:
+                working_ollama: list[dict[str, Any]] = list(messages)
+                if working_ollama and working_ollama[0].get("role") == "system":
+                    working_ollama[0] = {"role": "system", "content": effective_system_prompt}
+                else:
+                    working_ollama.insert(0, {"role": "system", "content": effective_system_prompt})
+                working_gemini: list[dict[str, str]] = [
+                    dict(m) for m in messages if m.get("role") != "system"
+                ]
+
+                for _round in range(MAX_TOOL_ROUNDS):
+                    if self._is_stopped():
+                        return "Response stopped."
+                    if provider == "ollama":
+                        try:
+                            response = chat(
+                                model=self.model,
+                                messages=working_ollama,
+                                tools=OLLAMA_TOOL_DEFS,
+                            )
+                        except TypeError:
+                            response = chat(
+                                model=self.model,
+                                messages=working_ollama,
+                            )
+                        except ResponseError as err:
+                            if "tool" in str(getattr(err, "error", "")).lower():
+                                response = chat(
+                                    model=self.model,
+                                    messages=working_ollama,
+                                )
+                            else:
+                                raise
+                    else:
+                        response = self.gemini_provider.generate(
+                            working_gemini,
+                            effective_system_prompt,
+                        )
+
+                    calls, text = extract_tool_calls(response)
+                    if not calls:
+                        if self._is_stopped():
+                            return "Response stopped."
+                        if stream_q is not None and text:
+                            stream_q.put({"type": "token", "text": text})
+                        return text
+
+                    raw_msg = getattr(response, "message", None)
+                    native_calls = getattr(raw_msg, "tool_calls", None) if raw_msg is not None else None
+                    assistant_entry: dict[str, Any] = {"role": "assistant", "content": text}
+                    if native_calls:
+                        assistant_entry["tool_calls"] = native_calls
+                    working_ollama.append(assistant_entry)
+                    working_gemini.append(
+                        {
+                            "role": "assistant",
+                            "content": text or f"Calling tools: {', '.join(c.name for c in calls)}",
+                        }
+                    )
+
+                    result_summaries: list[str] = []
+                    for call in calls:
+                        if self._is_stopped():
+                            return "Response stopped."
+                        result = execute_tool_call(call, self.skill_manager, self.executor)
+                        working_ollama.append({"role": "tool", "name": call.name, "content": result})
+                        result_summaries.append(f"[Tool Result - {call.name}]:\n{result}")
+                    working_gemini.append({"role": "user", "content": "\n\n".join(result_summaries)})
+
+                # Final synthesis turn after tool rounds.
+                if provider == "ollama":
+                    if stream_q is not None:
+                        stream = chat(
+                            model=self.model,
+                            messages=working_ollama,
+                            stream=True,
+                        )
+                        collected: list[str] = []
+                        try:
+                            for chunk in stream:
+                                if self._is_stopped():
+                                    return "".join(collected).strip() or "Response stopped."
+                                delta = self._extract_stream_chunk_text(chunk)
+                                if delta:
+                                    collected.append(delta)
+                                    stream_q.put({"type": "token", "text": delta})
+                        finally:
+                            close_fn = getattr(stream, "close", None)
+                            if callable(close_fn):
+                                try:
+                                    close_fn()
+                                except Exception:
+                                    pass
+                        return "".join(collected)
+                    final_resp = chat(model=self.model, messages=working_ollama)
+                    return str(getattr(final_resp.message, "content", "") or "")
+
+                final_gemini = self.gemini_provider.generate(
+                    working_gemini,
+                    effective_system_prompt,
+                )
+                if stream_q is not None and final_gemini:
+                    stream_q.put({"type": "token", "text": final_gemini})
+                return final_gemini
             except OLLAMA_TRANSPORT_ERRORS:
                 failures.append(
                     "Ollama: I can't connect to the Ollama service. Start the Ollama app or service, then try again."

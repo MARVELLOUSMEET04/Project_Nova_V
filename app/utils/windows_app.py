@@ -34,6 +34,9 @@ class DesktopPrefs:
     auto_start_ollama: bool = True
     auto_start_hands_free: bool = True
     remember_local_token: bool = True
+    auto_morning_briefing: bool = True
+    briefing_hour: int = 8
+    last_briefing_date: str = ""
 
 
 def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
@@ -41,6 +44,11 @@ def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
+            raw_hour = raw.get("briefing_hour", 8)
+            try:
+                briefing_hour = max(0, min(23, int(raw_hour)))
+            except (TypeError, ValueError):
+                briefing_hour = 8
             return DesktopPrefs(
                 auto_start_web=bool(raw.get("auto_start_web", True)),
                 lan_mode=bool(raw.get("lan_mode", False)),
@@ -48,6 +56,9 @@ def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
                 auto_start_ollama=bool(raw.get("auto_start_ollama", True)),
                 auto_start_hands_free=bool(raw.get("auto_start_hands_free", True)),
                 remember_local_token=bool(raw.get("remember_local_token", True)),
+                auto_morning_briefing=bool(raw.get("auto_morning_briefing", True)),
+                briefing_hour=briefing_hour,
+                last_briefing_date=str(raw.get("last_briefing_date", "") or "")[:10],
             )
     except (OSError, ValueError):
         pass
