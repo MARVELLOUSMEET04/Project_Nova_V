@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import threading
+import time
 from typing import Callable
 
 from app.speech.voice_manager import (
     VoiceManager,
     VoiceUnavailableError,
     extract_wake_command,
+    find_wake_in_stream,
+    is_sleep_command,
+    pcm_rms,
+    play_chime,
 )
 
 
 class HandsFreeListener:
-    """Continuously listen for 'Hey NOVA' / 'NOVA' and dispatch spoken commands."""
+    """Continuously listen for 'Hey NOVA' / 'NOVA', manage awake follow-ups, and handle sleep/barge-in."""
 
     def __init__(
         self,
@@ -24,28 +30,95 @@ class HandsFreeListener:
         on_barge_in: Callable[[], None] | None = None,
         wake_window_seconds: int = 3,
         pause_seconds: float = 0.25,
+        on_sleep: Callable[[], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
+        awake_timeout_seconds: float = 14.0,
     ):
         self.voice = voice
         self.on_command = on_command
         self.on_error = on_error
         self.on_wake = on_wake
         self.on_barge_in = on_barge_in
+        self.on_sleep = on_sleep
+        self.on_partial = on_partial
+        self.on_level = on_level
         self.wake_window_seconds = max(1, min(int(wake_window_seconds), 8))
         self.pause_seconds = max(0.05, float(pause_seconds))
+        self.awake_timeout_seconds = max(4.0, float(awake_timeout_seconds))
         self._stop_event = threading.Event()
         self._speaking_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+        self._awake = False
+        self._awake_until = 0.0
+        self._force_sleep_requested = False
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def is_awake(self) -> bool:
+        with self._state_lock:
+            return self._awake
+
     def set_speaking(self, active: bool) -> None:
-        """Pause microphone listening while NOVA is speaking to avoid feedback."""
+        """Pause wake transcription while NOVA is speaking to avoid speaker echo."""
         if active:
             self._speaking_event.set()
         else:
             self._speaking_event.clear()
+            with self._state_lock:
+                if self._awake:
+                    self._awake_until = time.monotonic() + self.awake_timeout_seconds
+
+    def notify_reply_finished(self) -> None:
+        """Refresh the follow-up listening window once a spoken/thinking turn finishes."""
+        with self._state_lock:
+            if self._awake:
+                self._awake_until = time.monotonic() + self.awake_timeout_seconds
+
+    def force_sleep(self) -> None:
+        """Immediately return an active wake session back to quiet standby."""
+        with self._state_lock:
+            was_awake = self._awake
+            self._awake = False
+            self._awake_until = 0.0
+            self._force_sleep_requested = True
+        if was_awake and self.on_sleep is not None:
+            try:
+                self.on_sleep()
+            except Exception:
+                pass
+
+    def _enter_awake(self, play_audio_cue: bool = True) -> None:
+        with self._state_lock:
+            already = self._awake
+            self._awake = True
+            self._awake_until = time.monotonic() + self.awake_timeout_seconds
+            self._force_sleep_requested = False
+        if not already and play_audio_cue:
+            play_chime("wake")
+        if not already and self.on_wake is not None:
+            try:
+                self.on_wake()
+            except Exception:
+                pass
+
+    def _enter_sleep(self, play_audio_cue: bool = True) -> None:
+        with self._state_lock:
+            was_awake = self._awake
+            self._awake = False
+            self._awake_until = 0.0
+        if was_awake:
+            if play_audio_cue:
+                play_chime("sleep")
+            if self.on_sleep is not None:
+                try:
+                    self.on_sleep()
+                except Exception:
+                    pass
 
     def start(self) -> None:
         """Validate local speech availability and start the background listener."""
@@ -68,6 +141,7 @@ class HandsFreeListener:
     def stop(self, timeout: float = 2.0) -> None:
         """Stop the background wake-word loop."""
         self._stop_event.set()
+        self._enter_sleep(play_audio_cue=False)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._thread = None
@@ -82,7 +156,6 @@ class HandsFreeListener:
                 silence_seconds=0.9,
             )
         except VoiceUnavailableError as error:
-            # Silence or unclear ambient audio during idle wake listening is normal.
             if "didn't hear clear speech" in str(error).lower():
                 return None
             raise
@@ -90,9 +163,11 @@ class HandsFreeListener:
         command = extract_wake_command(transcript)
         if command is None:
             return None
+        if is_sleep_command(command):
+            self._enter_sleep(play_audio_cue=True)
+            return None
         if command == "":
-            if self.on_wake is not None:
-                self.on_wake()
+            self._enter_awake(play_audio_cue=True)
             try:
                 command = self.voice.listen_vad(
                     max_seconds=self.voice.duration,
@@ -102,6 +177,9 @@ class HandsFreeListener:
                 if "didn't hear clear speech" in str(error).lower():
                     return None
                 raise
+            if is_sleep_command(command):
+                self._enter_sleep(play_audio_cue=True)
+                return None
 
         if command.strip():
             self.on_command(command.strip())
@@ -126,7 +204,178 @@ class HandsFreeListener:
                 pass
         return True
 
+    def _dispatch_recognized_text(self, text: str, was_wake_utt: bool) -> None:
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            return
+
+        # Explicit spoken sleep always returns NOVA to quiet standby
+        wake_sub = find_wake_in_stream(cleaned)
+        if is_sleep_command(cleaned) or (wake_sub is not None and is_sleep_command(wake_sub)):
+            self._enter_sleep(play_audio_cue=True)
+            return
+
+        if was_wake_utt or not self.is_awake:
+            cmd = wake_sub if wake_sub is not None else extract_wake_command(cleaned, include_aliases=True)
+            if cmd is None:
+                return
+            self._enter_awake(play_audio_cue=True)
+            if cmd and not is_sleep_command(cmd):
+                self.on_command(cmd)
+            elif cmd and is_sleep_command(cmd):
+                self._enter_sleep(play_audio_cue=True)
+            return
+
+        # Already awake: accept direct follow-ups (and strip optional repeated wake prefix)
+        follow_up = wake_sub if wake_sub is not None else cleaned
+        if is_sleep_command(follow_up):
+            self._enter_sleep(play_audio_cue=True)
+            return
+        if len(follow_up) >= 2:
+            with self._state_lock:
+                self._awake_until = time.monotonic() + self.awake_timeout_seconds
+            self.on_command(follow_up)
+
+    def _run_streaming_vosk_loop(self) -> None:
+        """Continuous zero-gap Vosk microphone stream for instant wake, live partial HUD, and sleep."""
+        import sounddevice as audio
+
+        model, kaldi_cls, vosk_ffi = self.voice.ensure_vosk_model()
+        threshold = self.voice.calibrate_noise_floor()
+        block_frames = self.voice.sample_rate // 10  # 100ms chunks
+        recognizer = kaldi_cls(model, self.voice.sample_rate)
+
+        wake_in_utt = False
+        wake_detected_at = 0.0
+        last_speech_at = time.monotonic()
+        last_partial_sent = ""
+        barge_hits = 0
+
+        with audio.RawInputStream(
+            samplerate=self.voice.sample_rate,
+            blocksize=block_frames,
+            channels=1,
+            dtype="int16",
+            device=self.voice.input_device,
+        ) as stream:
+            while not self._stop_event.is_set():
+                try:
+                    raw_bytes, _overflowed = stream.read(block_frames)
+                except Exception as err:
+                    raise VoiceUnavailableError(f"Microphone stream error: {err}") from err
+
+                block = bytes(raw_bytes)
+                now = time.monotonic()
+                rms = pcm_rms(block)
+
+                with self._state_lock:
+                    if self._force_sleep_requested:
+                        self._force_sleep_requested = False
+                        wake_in_utt = False
+                        last_partial_sent = ""
+                        recognizer.Reset()
+
+                if self._speaking_event.is_set():
+                    barge_threshold = max(1600.0, threshold * 2.15)
+                    if rms >= barge_threshold:
+                        barge_hits += 1
+                        if barge_hits >= 2:
+                            barge_hits = 0
+                            self.voice.stop_speaking()
+                            self.set_speaking(False)
+                            self._enter_awake(play_audio_cue=False)
+                            recognizer.Reset()
+                            if self.on_barge_in is not None:
+                                try:
+                                    self.on_barge_in()
+                                except Exception:
+                                    pass
+                    else:
+                        barge_hits = 0
+                    continue
+
+                barge_hits = 0
+                if self.on_level is not None and (self.is_awake or wake_in_utt):
+                    span = max(threshold * 1.8, 900.0)
+                    norm_level = max(0.0, min((rms - threshold * 0.55) / span, 1.0))
+                    try:
+                        self.on_level(norm_level)
+                    except Exception:
+                        pass
+
+                # Idle timeout while awake -> return quietly to standby & hide overlay
+                with self._state_lock:
+                    timed_out = self._awake and not wake_in_utt and self._awake_until > 0 and now >= self._awake_until
+                if timed_out:
+                    wake_in_utt = False
+                    last_partial_sent = ""
+                    recognizer.Reset()
+                    self._enter_sleep(play_audio_cue=True)
+                    continue
+
+                if rms >= threshold:
+                    last_speech_at = now
+                    with self._state_lock:
+                        if self._awake:
+                            self._awake_until = now + self.awake_timeout_seconds
+
+                pcm_ptr = vosk_ffi.from_buffer("char[]", block)
+                accepted = recognizer.AcceptWaveform(pcm_ptr)
+
+                if accepted:
+                    final_text = str(json.loads(recognizer.Result()).get("text", "")).strip()
+                    was_wake = wake_in_utt
+                    wake_in_utt = False
+                    last_partial_sent = ""
+                    recognizer.Reset()
+                    if final_text:
+                        self._dispatch_recognized_text(final_text, was_wake)
+                    continue
+
+                partial = str(json.loads(recognizer.PartialResult()).get("partial", "")).strip()
+                if partial:
+                    if not self.is_awake and not wake_in_utt:
+                        if find_wake_in_stream(partial) is not None:
+                            wake_in_utt = True
+                            wake_detected_at = now
+                            self._enter_awake(play_audio_cue=True)
+                    if (self.is_awake or wake_in_utt) and self.on_partial is not None:
+                        shown = extract_wake_command(partial, include_aliases=True)
+                        clean_partial = shown if shown is not None else partial
+                        if clean_partial and clean_partial != last_partial_sent:
+                            last_partial_sent = clean_partial
+                            try:
+                                self.on_partial(clean_partial)
+                            except Exception:
+                                pass
+
+                    # Flush utterance promptly once speaker pauses cleanly for ~1.0s
+                    silence_elapsed = now - last_speech_at
+                    since_wake = (now - wake_detected_at) if wake_in_utt else 2.0
+                    if silence_elapsed >= 1.05 and since_wake >= 0.9:
+                        final_text = str(json.loads(recognizer.FinalResult()).get("text", "")).strip() or partial
+                        was_wake = wake_in_utt
+                        wake_in_utt = False
+                        last_partial_sent = ""
+                        recognizer.Reset()
+                        self._dispatch_recognized_text(final_text, was_wake)
+
     def _loop(self) -> None:
+        if isinstance(self.voice, VoiceManager) and self.voice.engine == "vosk":
+            try:
+                self._run_streaming_vosk_loop()
+                return
+            except VoiceUnavailableError as error:
+                if self.on_error is not None:
+                    self.on_error(str(error))
+                self._stop_event.set()
+                return
+            except Exception as error:
+                if self.on_error is not None:
+                    self.on_error(f"Hands-free listener stopped: {error}")
+                self._stop_event.set()
+                return
+
         while not self._stop_event.is_set():
             if self._speaking_event.is_set():
                 if self.on_barge_in is not None and self._monitor_barge_in():

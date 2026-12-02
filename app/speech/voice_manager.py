@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Iterator
 import ctypes
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import struct
 import tempfile
 import threading
 import time
+import wave
 
 from app.utils.paths import get_app_root
 
@@ -21,6 +23,35 @@ class VoiceUnavailableError(RuntimeError):
 
 
 DEFAULT_WAKE_WORDS = ("hey nova", "ok nova", "nova")
+WAKE_PHONETIC_ALIASES = (
+    "hey noah",
+    "ok noah",
+    "okay nova",
+    "okay noah",
+    "hi nova",
+    "hello nova",
+    "a nova",
+    "hey no var",
+    "hey know",
+)
+DEFAULT_SLEEP_PHRASES = (
+    "go to sleep",
+    "sleep",
+    "sleep nova",
+    "nova sleep",
+    "hey nova sleep",
+    "hey nova go to sleep",
+    "ok nova go to sleep",
+    "nova go to sleep",
+    "stop listening",
+    "dismiss",
+    "that's all",
+    "thats all",
+    "never mind",
+    "nevermind",
+    "goodnight nova",
+    "bye nova",
+)
 DEFAULT_NEURAL_VOICE = "en-GB-RyanNeural"
 NEURAL_VOICE_ALIASES = {
     "jarvis": "en-GB-RyanNeural",
@@ -85,6 +116,8 @@ def split_speakable_sentences(buffer: str, *, flush: bool = False) -> tuple[list
 def extract_wake_command(
     transcript: str,
     wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS,
+    *,
+    include_aliases: bool = False,
 ) -> str | None:
     """Return the trailing command if transcript starts with a wake word, '' if wake-only, else None."""
     if not isinstance(transcript, str):
@@ -93,7 +126,8 @@ def extract_wake_command(
     if not cleaned:
         return None
     lowered = cleaned.lower()
-    for phrase in sorted(wake_words, key=len, reverse=True):
+    candidates = tuple(wake_words) + (WAKE_PHONETIC_ALIASES if include_aliases else ())
+    for phrase in sorted(candidates, key=len, reverse=True):
         pattern = rf"^(?:{re.escape(phrase)})(?:[\s,.:;!?]+(.*))?$"
         match = re.fullmatch(pattern, lowered, re.IGNORECASE)
         if match:
@@ -102,6 +136,75 @@ def extract_wake_command(
             offset = len(cleaned) - len(match.group(1))
             return cleaned[offset:].strip(" ,.:;!?")
     return None
+
+
+def find_wake_in_stream(transcript: str) -> str | None:
+    """Detect a wake phrase at start OR after filler words inside streaming speech."""
+    direct = extract_wake_command(transcript, include_aliases=True)
+    if direct is not None:
+        return direct
+    if not isinstance(transcript, str):
+        return None
+    cleaned = " ".join(transcript.strip().split())
+    if not cleaned:
+        return None
+    multi_phrases = (
+        "hey nova",
+        "ok nova",
+        "okay nova",
+        "hi nova",
+        "hello nova",
+        "hey noah",
+        "ok noah",
+        "okay noah",
+        "hey know",
+    )
+    pattern = r"\b(?:" + "|".join(re.escape(p) for p in multi_phrases) + r")(?:[\s,.:;!?]+(.*))?$"
+    match = re.search(pattern, cleaned, re.IGNORECASE)
+    if match:
+        tail = (match.group(1) or "").strip(" ,.:;!?")
+        return tail
+    return None
+
+
+def is_sleep_command(transcript: str) -> bool:
+    """Return True if transcript asks NOVA's voice wake session to go back to sleep."""
+    if not isinstance(transcript, str):
+        return False
+    norm = re.sub(r"[^a-z\s']", " ", transcript.lower()).strip()
+    norm = " ".join(norm.split())
+    if not norm:
+        return False
+    return norm in DEFAULT_SLEEP_PHRASES or any(
+        norm.endswith(f" {phrase}") for phrase in ("go to sleep", "sleep nova", "stop listening", "goodnight nova")
+    )
+
+
+def play_chime(kind: str = "wake") -> None:
+    """Play a soft, non-blocking audio chime cue on Windows for wake or sleep feedback."""
+    if os.name != "nt":
+        return
+    try:
+        import winsound
+
+        sample_rate = 16_000
+        notes = ((523.25, 0.08), (783.99, 0.12)) if kind == "wake" else ((659.25, 0.08), (440.0, 0.12))
+        frames: list[bytes] = []
+        for freq, secs in notes:
+            total = int(sample_rate * secs)
+            for idx in range(total):
+                env = math.sin(math.pi * (idx / max(1, total - 1)))
+                val = int(4200 * env * math.sin(2.0 * math.pi * freq * (idx / sample_rate)))
+                frames.append(struct.pack("<h", val))
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(b"".join(frames))
+        winsound.PlaySound(buf.getvalue(), winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except Exception:
+        pass
 
 
 def pcm_rms(pcm_bytes: bytes) -> float:
@@ -146,6 +249,7 @@ class VoiceManager:
         self._vosk_model = None
         self._speak_stop_event = threading.Event()
         self._speak_lock = threading.Lock()
+        self.calibrated_threshold: float | None = None
         if not 1 <= self.duration <= 30:
             raise ValueError("NOVA_VOICE_RECORD_SECONDS must be between 1 and 30.")
 
@@ -188,6 +292,51 @@ class VoiceManager:
         self.input_device = device_id
         return devices[device_id]
 
+    def ensure_vosk_model(self):
+        """Load and cache the offline Vosk speech model and return (model, KaldiRecognizer, ffi)."""
+        if not self.model_path.is_dir():
+            raise VoiceUnavailableError(
+                "The local Vosk model is missing. Download a small model from "
+                "https://alphacephei.com/vosk/models and extract it to "
+                f"{self.model_path}."
+            )
+        try:
+            from vosk import KaldiRecognizer, Model
+            from vosk.vosk_cffi import ffi as vosk_ffi
+        except ImportError as error:
+            raise VoiceUnavailableError(
+                "Voice packages aren't available to the Python running NOVA."
+            ) from error
+        if self._vosk_model is None:
+            self._vosk_model = Model(str(self.model_path))
+        return self._vosk_model, KaldiRecognizer, vosk_ffi
+
+    def calibrate_noise_floor(self, sample_seconds: float = 0.4) -> float:
+        """Measure ambient microphone RMS briefly to set a reliable speech threshold."""
+        try:
+            import sounddevice as audio
+
+            block_frames = self.sample_rate // 10
+            blocks = max(2, int(round(sample_seconds * 10)))
+            levels: list[float] = []
+            with audio.RawInputStream(
+                samplerate=self.sample_rate,
+                blocksize=block_frames,
+                channels=1,
+                dtype="int16",
+                device=self.input_device,
+            ) as stream:
+                for _ in range(blocks):
+                    raw_bytes, _overflowed = stream.read(block_frames)
+                    levels.append(pcm_rms(bytes(raw_bytes)))
+            levels.sort()
+            median_rms = levels[len(levels) // 2] if levels else 0.0
+            threshold = max(350.0, min(median_rms * 1.42, 2400.0))
+        except Exception:
+            threshold = 420.0
+        self.calibrated_threshold = threshold
+        return threshold
+
     def listen_once(self) -> str:
         """Record one bounded clip and transcribe it locally."""
         if self.engine == "whisper":
@@ -204,10 +353,15 @@ class VoiceManager:
     ) -> str:
         """Capture one speech utterance, stopping early after trailing silence."""
         limit = max_seconds if max_seconds is not None else self.duration
+        eff_threshold = (
+            self.calibrated_threshold
+            if (energy_threshold == 350.0 and self.calibrated_threshold is not None)
+            else energy_threshold
+        )
         pcm_data = self._capture_pcm_vad(
             max_seconds=limit,
             silence_seconds=silence_seconds,
-            energy_threshold=energy_threshold,
+            energy_threshold=eff_threshold,
         )
         if not pcm_data:
             raise VoiceUnavailableError("I didn't hear clear speech. Try again.")

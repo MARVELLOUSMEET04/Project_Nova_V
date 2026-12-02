@@ -171,7 +171,16 @@ const speechSynthesisSupported =
 function extractWakeCommand(transcript) {
   const cleaned = String(transcript || "").trim().replace(/\s+/g, " ");
   if (!cleaned) return null;
-  const phrases = ["hey nova", "ok nova", "nova"];
+  const phrases = [
+    "hey nova",
+    "ok nova",
+    "okay nova",
+    "hey noah",
+    "ok noah",
+    "hi nova",
+    "hello nova",
+    "nova",
+  ];
   for (const phrase of phrases) {
     const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const match = cleaned.match(new RegExp(`^${escaped}(?:[\\s,.:;!?]+(.*))?$`, "i"));
@@ -180,6 +189,31 @@ function extractWakeCommand(transcript) {
     }
   }
   return null;
+}
+
+function isSleepPhrase(transcript) {
+  const norm = String(transcript || "")
+    .toLowerCase()
+    .replace(/[^a-z\s']/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return new Set([
+    "go to sleep",
+    "sleep",
+    "sleep nova",
+    "nova sleep",
+    "hey nova sleep",
+    "hey nova go to sleep",
+    "ok nova go to sleep",
+    "stop listening",
+    "dismiss",
+    "that's all",
+    "thats all",
+    "never mind",
+    "nevermind",
+    "goodnight nova",
+    "bye nova",
+  ]).has(norm);
 }
 
 function cleanTextForSpeech(text) {
@@ -512,6 +546,8 @@ export default function NovaApp() {
   const [speaking, setSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
   const [handsFree, setHandsFree] = useState(false);
+  const [browserAwake, setBrowserAwake] = useState(false);
+  const [wakeCaption, setWakeCaption] = useState("What's on your mind?");
 
   const endRef = useRef(null);
   const textareaRef = useRef(null);
@@ -1770,7 +1806,8 @@ export default function NovaApp() {
   }
 
   useEffect(() => {
-    if (!handsFree || !SpeechRecognitionApi || !readyToChat) {
+      if (!handsFree || !SpeechRecognitionApi || !readyToChat) {
+        setBrowserAwake(false);
       try {
         handsFreeRecognitionRef.current?.stop();
       } catch {}
@@ -1783,6 +1820,14 @@ export default function NovaApp() {
     recognition.lang = navigator.language || "en-US";
     recognition.interimResults = true;
     recognition.continuous = true;
+
+    const sleepTimer = setInterval(() => {
+      if (awaitingWakeUntilRef.current > 0 && Date.now() > awaitingWakeUntilRef.current) {
+        awaitingWakeUntilRef.current = 0;
+        setBrowserAwake(false);
+        setWakeCaption("What's on your mind?");
+      }
+    }, 500);
 
     recognition.onresult = (event) => {
       if (!active) return;
@@ -1803,7 +1848,9 @@ export default function NovaApp() {
           if (interruptWake) {
             stopSpeaking();
             if (thinkingRef.current) stopResponseRef.current?.();
-            awaitingWakeUntilRef.current = 0;
+            awaitingWakeUntilRef.current = Date.now() + 14_000;
+            setBrowserAwake(true);
+            setWakeCaption(interruptWake);
             setTimeout(() => {
               if (active) sendTextRef.current?.(interruptWake);
             }, 90);
@@ -1812,20 +1859,40 @@ export default function NovaApp() {
         return;
       }
 
-      if (!latest?.isFinal) return;
+      if (!latest?.isFinal) {
+        if (Date.now() <= awaitingWakeUntilRef.current) {
+          setWakeCaption(`"${transcript}"`);
+        }
+        return;
+      }
       const wakeCommand = extractWakeCommand(transcript);
       if (wakeCommand !== null) {
-        if (wakeCommand) {
+        if (isSleepPhrase(wakeCommand)) {
           awaitingWakeUntilRef.current = 0;
+          setBrowserAwake(false);
+          setWakeCaption("What's on your mind?");
+          return;
+        }
+        awaitingWakeUntilRef.current = Date.now() + 14_000;
+        setBrowserAwake(true);
+        if (wakeCommand) {
+          setWakeCaption(wakeCommand);
           sendTextRef.current?.(wakeCommand);
         } else {
-          awaitingWakeUntilRef.current = Date.now() + 10_000;
+          setWakeCaption("What's on your mind?");
           if (speakReplies) speakText("Yes?");
         }
         return;
       }
       if (Date.now() <= awaitingWakeUntilRef.current) {
-        awaitingWakeUntilRef.current = 0;
+        if (isSleepPhrase(transcript)) {
+          awaitingWakeUntilRef.current = 0;
+          setBrowserAwake(false);
+          setWakeCaption("What's on your mind?");
+          return;
+        }
+        awaitingWakeUntilRef.current = Date.now() + 14_000;
+        setWakeCaption(transcript);
         sendTextRef.current?.(transcript);
       }
     };
@@ -1834,6 +1901,7 @@ export default function NovaApp() {
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
         active = false;
         setHandsFree(false);
+        setBrowserAwake(false);
         setError("Microphone permission was denied for hands-free mode.");
       }
     };
@@ -1855,6 +1923,8 @@ export default function NovaApp() {
 
     return () => {
       active = false;
+      clearInterval(sleepTimer);
+      setBrowserAwake(false);
       try {
         recognition.stop();
       } catch {}
@@ -3432,6 +3502,69 @@ export default function NovaApp() {
               </div>
             </form>
           </section>
+        </div>
+      )}
+      {browserAwake && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: "92px",
+            transform: "translateX(-50%)",
+            zIndex: 95,
+            width: "290px",
+            padding: "20px 18px 16px",
+            borderRadius: "24px",
+            background: "rgba(6, 20, 51, 0.94)",
+            border: "1px solid rgba(58, 134, 255, 0.45)",
+            boxShadow: "0 20px 56px rgba(0, 128, 255, 0.28)",
+            backdropFilter: "blur(18px)",
+            textAlign: "center",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              awaitingWakeUntilRef.current = 0;
+              setBrowserAwake(false);
+            }}
+            style={{
+              position: "absolute",
+              top: "10px",
+              right: "10px",
+              border: "none",
+              borderRadius: "999px",
+              padding: "3px 8px",
+              fontSize: "0.72rem",
+              background: "rgba(255,255,255,0.08)",
+              color: "#9fc5ff",
+              cursor: "pointer",
+            }}
+          >
+            Sleep ×
+          </button>
+          <div
+            style={{
+              width: "96px",
+              height: "96px",
+              margin: "4px auto 12px",
+              borderRadius: "50%",
+              background:
+                "radial-gradient(circle at 68% 70%, #2ef2ff 0%, #0088ff 42%, #0c2796 76%, #020826 100%)",
+              border: "2px solid rgba(110, 195, 255, 0.35)",
+              boxShadow: thinking
+                ? "0 0 36px rgba(76, 125, 255, 0.65)"
+                : "0 0 38px rgba(0, 210, 255, 0.6)",
+            }}
+          />
+          <div style={{ color: "#ffffff", fontWeight: 700, fontSize: "1.02rem" }}>
+            {thinking ? "On it..." : speaking ? "NOVA" : "I'm listening..."}
+          </div>
+          <div style={{ color: "#c5ddff", fontSize: "0.86rem", marginTop: "4px" }}>
+            {wakeCaption || "What's on your mind?"}
+          </div>
         </div>
       )}
     </div>

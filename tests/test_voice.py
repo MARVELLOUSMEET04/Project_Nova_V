@@ -12,9 +12,12 @@ from app.speech.voice_manager import (
     VoiceUnavailableError,
     clean_speech_text,
     extract_wake_command,
+    find_wake_in_stream,
+    is_sleep_command,
     pcm_rms,
     split_speakable_sentences,
 )
+from app.ui.orb_overlay import NovaOrbOverlay, render_orb_frame_pil
 
 
 class VoiceManagerTests(unittest.TestCase):
@@ -240,6 +243,51 @@ class VoiceManagerTests(unittest.TestCase):
         self.assertTrue(barge_listener._monitor_barge_in())
         mock_voice.stop_speaking.assert_called_once_with()
         self.assertEqual(barge_calls, [True])
+
+    def test_wake_aliases_sleep_commands_and_floating_orb_overlay_states(self):
+        self.assertEqual(extract_wake_command("hey noah what is the time", include_aliases=True), "what is the time")
+        self.assertEqual(find_wake_in_stream("um hey nova open notepad"), "open notepad")
+        self.assertTrue(is_sleep_command("go to sleep"))
+        self.assertTrue(is_sleep_command("Hey NOVA sleep"))
+        self.assertFalse(is_sleep_command("what time is it"))
+
+        frame = render_orb_frame_pil(144, phase=0.8, level=0.45, state="listening")
+        self.assertEqual(frame.size, (144, 144))
+        self.assertEqual(frame.mode, "RGBA")
+
+        overlay = NovaOrbOverlay(headless=True)
+        self.assertFalse(overlay.visible)
+        overlay.wake()
+        self.assertTrue(overlay.visible)
+        self.assertEqual(overlay.state, "listening")
+        overlay.set_transcript("check battery")
+        self.assertIn("check battery", overlay.subtitle)
+        overlay.set_thinking("check battery")
+        self.assertEqual(overlay.state, "thinking")
+        overlay.set_speaking("Battery is 90%.")
+        self.assertEqual(overlay.state, "speaking")
+        overlay.sleep(announce=False)
+        self.assertFalse(overlay.visible)
+        self.assertEqual(overlay.state, "sleeping")
+
+        # Streaming state machine handles wake -> follow-up -> spoken sleep
+        dispatched: list[str] = []
+        wakes: list[bool] = []
+        sleeps: list[bool] = []
+        hl = HandsFreeListener(
+            voice=Mock(),
+            on_command=dispatched.append,
+            on_wake=lambda: wakes.append(True),
+            on_sleep=lambda: sleeps.append(True),
+        )
+        hl._dispatch_recognized_text("hey noah", True)
+        self.assertTrue(hl.is_awake)
+        self.assertEqual(len(wakes), 1)
+        hl._dispatch_recognized_text("check my battery", False)
+        self.assertEqual(dispatched, ["check my battery"])
+        hl._dispatch_recognized_text("go to sleep", False)
+        self.assertFalse(hl.is_awake)
+        self.assertEqual(len(sleeps), 1)
 
 
 if __name__ == "__main__":

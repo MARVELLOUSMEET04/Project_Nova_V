@@ -21,6 +21,7 @@ from app.memory.long_term import LongTermMemory
 from app.notes.reminder_watcher import format_reminder_alerts, resolve_reminder_store
 from app.speech.hands_free import HandsFreeListener
 from app.speech.voice_manager import VoiceManager, VoiceUnavailableError
+from app.ui.orb_overlay import NovaOrbOverlay
 from app.utils.paths import get_app_root
 from app.utils.windows_app import (
     DEFAULT_ICON_ICO,
@@ -129,6 +130,7 @@ class NovaZeroClickRuntime:
         self.on_status_changed = on_status_changed
         self.last_status = ""
         self.voice_replies_enabled = True
+        self.overlay = NovaOrbOverlay(on_sleep_click=self._on_overlay_sleep_clicked)
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nova-runtime")
         self._hands_free: HandsFreeListener | None = None
         self._reminder_store = resolve_reminder_store(self.brain)
@@ -149,6 +151,7 @@ class NovaZeroClickRuntime:
             return
         self._started = True
         self._stop_event.clear()
+        self.overlay.start()
 
         if self.prefs.auto_start_web and not self.web_bridge.is_running:
             try:
@@ -218,6 +221,7 @@ class NovaZeroClickRuntime:
                 if self._hands_free is not None:
                     self._hands_free.stop()
                     self._hands_free = None
+                self.overlay.sleep(announce=False)
                 self.last_status = "Hands-free 'Hey NOVA' listener stopped."
                 self._notify_ui()
                 return self.last_status
@@ -229,8 +233,11 @@ class NovaZeroClickRuntime:
                 voice=self.voice,
                 on_command=self._on_hands_free_command,
                 on_error=self._on_hands_free_error,
-                on_wake=lambda: self._notify("NOVA Listening", "Heard 'Hey NOVA' — listening..."),
-                on_barge_in=lambda: self.brain.request_stop(),
+                on_wake=self._on_hands_free_wake,
+                on_sleep=self._on_hands_free_sleep,
+                on_partial=self.overlay.set_transcript,
+                on_level=self.overlay.set_level,
+                on_barge_in=self._on_hands_free_barge_in,
             )
             try:
                 listener.start()
@@ -242,19 +249,52 @@ class NovaZeroClickRuntime:
         self._notify_ui()
         return self.last_status
 
+    def _on_hands_free_wake(self) -> None:
+        self.overlay.wake("I'm listening...", "What's on your mind?")
+        self._notify("NOVA Listening", "Heard 'Hey NOVA' — listening...")
+
+    def _on_hands_free_sleep(self) -> None:
+        self.overlay.sleep(announce=True)
+
+    def _on_overlay_sleep_clicked(self) -> None:
+        listener = self._hands_free
+        if listener is not None:
+            listener.force_sleep()
+
+    def _on_hands_free_barge_in(self) -> None:
+        self.brain.request_stop()
+        self.overlay.wake("I'm listening...", "Interrupted — go ahead")
+
     def _on_hands_free_command(self, command: str) -> None:
         def _run() -> None:
             listener = self._hands_free
+            self.overlay.set_thinking(command)
             if self.voice_replies_enabled and hasattr(self.brain, "think_stream"):
                 if listener is not None:
                     listener.set_speaking(True)
                 try:
-                    reply = self.voice.speak_stream(self.brain.think_stream(command))
+                    def _stream_with_overlay():
+                        spoken_once = False
+                        chunks: list[str] = []
+                        for evt in self.brain.think_stream(command):
+                            if isinstance(evt, dict) and evt.get("type") == "token" and evt.get("text"):
+                                chunks.append(str(evt["text"]))
+                                if not spoken_once and len("".join(chunks)) >= 12:
+                                    spoken_once = True
+                                    self.overlay.set_speaking("".join(chunks))
+                            elif isinstance(evt, dict) and evt.get("type") == "done":
+                                self.overlay.set_speaking(str(evt.get("reply") or "".join(chunks)))
+                            yield evt
+
+                    reply = self.voice.speak_stream(_stream_with_overlay())
                 except Exception as error:
                     reply = f"Voice command failed: {error}"
                 finally:
                     if listener is not None:
                         listener.set_speaking(False)
+                        listener.notify_reply_finished()
+                        if listener.is_awake:
+                            self.overlay.wake("I'm listening...", "Ask a follow-up or say 'go to sleep'")
                 fastapi_app.push_ui_alert(f"Voice ({command}): {reply}")
                 self._notify("NOVA Voice", reply[:220])
                 self._notify_ui()
@@ -268,6 +308,7 @@ class NovaZeroClickRuntime:
             self._notify("NOVA Voice", reply[:220])
             if self.voice_replies_enabled and listener is not None:
                 listener.set_speaking(True)
+                self.overlay.set_speaking(reply)
                 try:
                     self.voice.speak_reply(reply)
                 except Exception:
@@ -275,6 +316,9 @@ class NovaZeroClickRuntime:
                 finally:
                     if self._hands_free is not None:
                         self._hands_free.set_speaking(False)
+                        self._hands_free.notify_reply_finished()
+                        if self._hands_free.is_awake:
+                            self.overlay.wake("I'm listening...", "Ask a follow-up or say 'go to sleep'")
 
         self.executor.submit(_run)
 
@@ -523,6 +567,7 @@ class NovaZeroClickRuntime:
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self.overlay.shutdown()
         fastapi_app.set_desktop_hooks(None)
         if self._hands_free is not None:
             try:

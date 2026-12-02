@@ -37,7 +37,10 @@ hiddenimports = [
     "qrcode.image.svg",
     "pypdf",
     "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.ImageFilter",
     "PIL.ImageGrab",
+    "PIL.ImageTk",
     "edge_tts",
     "aiohttp",
 ]
