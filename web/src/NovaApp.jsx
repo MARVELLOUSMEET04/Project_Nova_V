@@ -652,6 +652,14 @@ export default function NovaApp() {
       });
   }, [normalizedUrl]);
 
+  const getBearerToken = useCallback(async () => {
+    if (usingFirebase) {
+      if (!firebaseUser) return "";
+      return firebaseUser.getIdToken();
+    }
+    return token;
+  }, [firebaseUser, token, usingFirebase]);
+
   const stopSpeaking = useCallback(() => {
     speechGenerationRef.current += 1;
     speechQueueRef.current.forEach((item) => {
@@ -830,14 +838,6 @@ export default function NovaApp() {
       });
     });
   }, [usingFirebase]);
-
-  const getBearerToken = useCallback(async () => {
-    if (usingFirebase) {
-      if (!firebaseUser) return "";
-      return firebaseUser.getIdToken();
-    }
-    return token;
-  }, [firebaseUser, token, usingFirebase]);
 
   const pushBrowserNotification = useCallback((title, body) => {
     if (!notificationsEnabled || typeof window === "undefined" || !("Notification" in window)) return;
