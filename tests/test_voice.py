@@ -289,6 +289,138 @@ class VoiceManagerTests(unittest.TestCase):
         self.assertFalse(hl.is_awake)
         self.assertEqual(len(sleeps), 1)
 
+    def test_wake_grammar_and_unk_stripping(self):
+        import json
+        from app.speech.voice_manager import (
+            WAKE_GRAMMAR_JSON,
+            WAKE_GRAMMAR_PHRASES,
+            extract_wake_command,
+            find_wake_in_stream,
+            is_sleep_command,
+        )
+
+        phrases = json.loads(WAKE_GRAMMAR_JSON)
+        self.assertEqual(phrases, list(WAKE_GRAMMAR_PHRASES))
+        self.assertIn("hey nova", phrases)
+        self.assertIn("[unk]", phrases)
+
+        self.assertEqual(
+            extract_wake_command("[unk] hey nova open youtube [unk]", include_aliases=True),
+            "open youtube",
+        )
+        self.assertEqual(find_wake_in_stream("[unk] ok nova [unk]"), "")
+        self.assertIsNone(find_wake_in_stream("[unk]"))
+        self.assertTrue(is_sleep_command("[unk] go to sleep [unk]"))
+        self.assertFalse(is_sleep_command("[unk]"))
+
+    def test_hands_free_wake_now_and_force_sleep(self):
+        wakes = []
+        sleeps = []
+        hl = HandsFreeListener(
+            voice=Mock(),
+            on_command=lambda _: None,
+            on_wake=lambda: wakes.append(True),
+            on_sleep=lambda: sleeps.append(True),
+        )
+        self.assertFalse(hl.is_awake)
+        hl.wake_now()
+        self.assertTrue(hl.is_awake)
+        self.assertEqual(len(wakes), 1)
+        hl.force_sleep()
+        self.assertFalse(hl.is_awake)
+        self.assertEqual(len(sleeps), 1)
+
+    def test_desktop_prefs_persists_audio_input_device(self):
+        import tempfile
+        from pathlib import Path
+        from app.utils.windows_app import DesktopPrefs, load_desktop_prefs, save_desktop_prefs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_path = Path(tmp) / "desktop_prefs.json"
+            prefs = DesktopPrefs(audio_input_device=3)
+            save_desktop_prefs(prefs, prefs_path)
+            loaded = load_desktop_prefs(prefs_path)
+            self.assertEqual(loaded.audio_input_device, 3)
+
+    def test_fastapi_desktop_mics_and_wake_orb_endpoints(self):
+        import os
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from fastapi.testclient import TestClient
+        from starlette.requests import Request
+        import app.api.fastapi_app as fastapi_app
+
+        token = "t" * 40
+        headers = {"Authorization": f"Bearer {token}"}
+        selected = {"id": 1}
+        woke = []
+
+        hooks = {
+            "list_mics": lambda: {
+                "devices": [{"id": 1, "name": "C-Media"}, {"id": 3, "name": "ASUS AI Mic"}],
+                "selected_device": selected["id"],
+                "live_level": 42,
+                "last_heard": "hey nova",
+                "hands_free_running": True,
+                "orb_awake": bool(woke),
+            },
+            "set_mic": lambda dev_id: (
+                selected.__setitem__("id", dev_id)
+                or {
+                    "devices": [{"id": 1, "name": "C-Media"}, {"id": 3, "name": "ASUS AI Mic"}],
+                    "selected_device": selected["id"],
+                    "live_level": 12,
+                    "last_heard": "",
+                    "hands_free_running": True,
+                    "orb_awake": False,
+                }
+            ),
+            "wake_orb": lambda: (
+                woke.append(True) or {"awake": True, "hands_free_running": True}
+            ),
+        }
+
+        prev_hooks = dict(fastapi_app._desktop_hooks)
+        client = TestClient(fastapi_app.app, base_url="https://127.0.0.1")
+        loopback_req = Request({"type": "http", "scheme": "http", "headers": [], "client": ("127.0.0.1", 55000)})
+        try:
+            fastapi_app.set_desktop_hooks(hooks)
+            with patch.object(fastapi_app, "_token", token), patch.object(fastapi_app, "_firebase_project_id", ""), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NOVA_PRESENTATION_MODE", None)
+                r1 = client.get("/desktop/mics", headers=headers)
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["selected_device"], 1)
+                self.assertEqual(len(r1.json()["devices"]), 2)
+
+                self.assertEqual(client.post("/desktop/mics", json={"device_id": 3}, headers=headers).status_code, 403)
+                self.assertEqual(client.post("/desktop/orb/wake", headers=headers).status_code, 403)
+
+                r2 = fastapi_app.desktop_set_mic(
+                    fastapi_app.DesktopMicRequest(device_id=3),
+                    loopback_req,
+                    headers["Authorization"],
+                )
+                self.assertEqual(r2["selected_device"], 3)
+
+                r3 = fastapi_app.desktop_wake_orb(loopback_req, headers["Authorization"])
+                self.assertTrue(r3["awake"])
+                self.assertEqual(len(woke), 1)
+
+                with patch.dict(os.environ, {"NOVA_PRESENTATION_MODE": "1"}):
+                    self.assertEqual(client.get("/desktop/mics", headers=headers).status_code, 403)
+                    with self.assertRaises(HTTPException) as ctx1:
+                        fastapi_app.desktop_set_mic(
+                            fastapi_app.DesktopMicRequest(device_id=1),
+                            loopback_req,
+                            headers["Authorization"],
+                        )
+                    self.assertEqual(ctx1.exception.status_code, 403)
+                    with self.assertRaises(HTTPException) as ctx2:
+                        fastapi_app.desktop_wake_orb(loopback_req, headers["Authorization"])
+                    self.assertEqual(ctx2.exception.status_code, 403)
+        finally:
+            fastapi_app.set_desktop_hooks(prev_hooks)
+
 
 if __name__ == "__main__":
     unittest.main()

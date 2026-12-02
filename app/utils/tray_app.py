@@ -121,10 +121,10 @@ class NovaZeroClickRuntime:
                 memory_store=LongTermMemory(),
                 conversation_store=ConversationStore(),
             )
-        self.voice = voice or VoiceManager()
         self.prefs_path = prefs_path
         self.startup_dir = startup_dir
         self.prefs = load_desktop_prefs(prefs_path)
+        self.voice = voice or VoiceManager(input_device=self.prefs.audio_input_device)
         self.web_bridge = web_bridge or WebBridgeServer(self.brain, lan_mode=self.prefs.lan_mode)
         self.on_notify = on_notify
         self.on_status_changed = on_status_changed
@@ -179,6 +179,9 @@ class NovaZeroClickRuntime:
             "get_briefing": self.get_briefing,
             "get_integrations": self.get_integrations,
             "connect_google": self.connect_google,
+            "list_mics": self.list_mics,
+            "set_mic": self.set_mic,
+            "wake_orb": self.wake_orb,
         })
 
         if self.prefs.auto_start_ollama and not is_ollama_running():
@@ -451,6 +454,7 @@ class NovaZeroClickRuntime:
 
     def get_status(self) -> dict:
         tailscale = self.web_bridge.tailscale_info() if hasattr(self.web_bridge, "tailscale_info") else detect_tailscale_info()
+        listener = self._hands_free
         return {
             "desktop_runtime": True,
             "ollama_running": is_ollama_running(),
@@ -461,6 +465,10 @@ class NovaZeroClickRuntime:
             "tailscale_url": getattr(self.web_bridge, "tailscale_url", None),
             "tailscale": tailscale,
             "hands_free_running": self.hands_free_running,
+            "audio_input_device": self.voice.input_device,
+            "live_mic_level": getattr(listener, "live_level", 0) if listener is not None else 0,
+            "last_heard": getattr(listener, "last_heard", "") if listener is not None else "",
+            "orb_awake": bool(listener and listener.is_awake),
             "auto_start_windows": is_windows_startup_enabled(self.startup_dir),
             "auto_start_ollama": bool(self.prefs.auto_start_ollama),
             "auto_start_hands_free": bool(self.prefs.auto_start_hands_free),
@@ -469,6 +477,55 @@ class NovaZeroClickRuntime:
             "briefing_hour": int(self.prefs.briefing_hour),
             "last_status": self.last_status,
         }
+
+    def list_mics(self) -> dict:
+        """List clean Windows input microphones plus live wake-listener signal level."""
+        cleaned: list[dict[str, object]] = []
+        seen_names: set[str] = set()
+        try:
+            raw_devices = self.voice.list_input_devices()
+        except VoiceUnavailableError:
+            raw_devices = []
+        for idx, name in raw_devices:
+            lowered = name.lower()
+            if any(skip in lowered for skip in ("sound mapper", "primary sound capture")):
+                continue
+            key = " ".join(lowered.split())
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            cleaned.append({"id": idx, "name": name})
+        listener = self._hands_free
+        return {
+            "devices": cleaned,
+            "selected_device": self.voice.input_device,
+            "live_level": getattr(listener, "live_level", 0) if listener is not None else 0,
+            "last_heard": getattr(listener, "last_heard", "") if listener is not None else "",
+            "hands_free_running": self.hands_free_running,
+            "orb_awake": bool(listener and listener.is_awake),
+        }
+
+    def set_mic(self, device_id: int | None) -> dict:
+        """Switch NOVA's active microphone device, persist preference, and restart listener."""
+        selected_name = self.voice.select_input_device(device_id)
+        self.prefs.audio_input_device = self.voice.input_device
+        save_desktop_prefs(self.prefs, self.prefs_path)
+        if self.hands_free_running:
+            self.set_hands_free(False)
+            self.set_hands_free(True)
+        self.last_status = f"Microphone set to: {selected_name}"
+        self._notify_ui()
+        return self.list_mics()
+
+    def wake_orb(self) -> dict:
+        """Pop the floating Orb HUD awake immediately so user can speak right away."""
+        if not self.hands_free_running:
+            self.set_hands_free(True)
+        if self._hands_free is not None:
+            self._hands_free.wake_now()
+        else:
+            self.overlay.wake("I'm listening...", "What's on your mind?")
+        return {"awake": True, "hands_free_running": self.hands_free_running}
 
     def get_briefing(self) -> str:
         """Assemble NOVA's daily briefing via registered workspace skills."""

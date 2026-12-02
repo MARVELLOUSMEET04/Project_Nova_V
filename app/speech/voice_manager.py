@@ -52,6 +52,20 @@ DEFAULT_SLEEP_PHRASES = (
     "goodnight nova",
     "bye nova",
 )
+WAKE_GRAMMAR_PHRASES = (
+    "hey nova",
+    "ok nova",
+    "okay nova",
+    "nova",
+    "hi nova",
+    "hello nova",
+    "go to sleep",
+    "sleep nova",
+    "nova sleep",
+    "stop listening",
+    "[unk]",
+)
+WAKE_GRAMMAR_JSON = json.dumps(list(WAKE_GRAMMAR_PHRASES))
 DEFAULT_NEURAL_VOICE = "en-GB-RyanNeural"
 NEURAL_VOICE_ALIASES = {
     "jarvis": "en-GB-RyanNeural",
@@ -122,7 +136,8 @@ def extract_wake_command(
     """Return the trailing command if transcript starts with a wake word, '' if wake-only, else None."""
     if not isinstance(transcript, str):
         return None
-    cleaned = " ".join(transcript.strip().split())
+    stripped_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
+    cleaned = " ".join(stripped_unk.strip().split())
     if not cleaned:
         return None
     lowered = cleaned.lower()
@@ -145,7 +160,8 @@ def find_wake_in_stream(transcript: str) -> str | None:
         return direct
     if not isinstance(transcript, str):
         return None
-    cleaned = " ".join(transcript.strip().split())
+    stripped_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
+    cleaned = " ".join(stripped_unk.strip().split())
     if not cleaned:
         return None
     multi_phrases = (
@@ -171,7 +187,8 @@ def is_sleep_command(transcript: str) -> bool:
     """Return True if transcript asks NOVA's voice wake session to go back to sleep."""
     if not isinstance(transcript, str):
         return False
-    norm = re.sub(r"[^a-z\s']", " ", transcript.lower()).strip()
+    without_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
+    norm = re.sub(r"[^a-z\s']", " ", without_unk.lower()).strip()
     norm = " ".join(norm.split())
     if not norm:
         return False

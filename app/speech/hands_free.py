@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from typing import Callable
 
 from app.speech.voice_manager import (
+    WAKE_GRAMMAR_JSON,
     VoiceManager,
     VoiceUnavailableError,
     extract_wake_command,
@@ -53,6 +55,9 @@ class HandsFreeListener:
         self._awake = False
         self._awake_until = 0.0
         self._force_sleep_requested = False
+        self._force_wake_requested = False
+        self.live_level: int = 0
+        self.last_heard: str = ""
 
     @property
     def is_running(self) -> bool:
@@ -78,6 +83,12 @@ class HandsFreeListener:
         with self._state_lock:
             if self._awake:
                 self._awake_until = time.monotonic() + self.awake_timeout_seconds
+
+    def wake_now(self) -> None:
+        """Manually wake NOVA into active listening mode immediately."""
+        with self._state_lock:
+            self._force_wake_requested = True
+        self._enter_awake(play_audio_cue=True)
 
     def force_sleep(self) -> None:
         """Immediately return an active wake session back to quiet standby."""
@@ -205,11 +216,11 @@ class HandsFreeListener:
         return True
 
     def _dispatch_recognized_text(self, text: str, was_wake_utt: bool) -> None:
-        cleaned = " ".join(str(text or "").split()).strip()
+        cleaned = " ".join(re.sub(r"\[unk\]", " ", str(text or ""), flags=re.IGNORECASE).split()).strip()
         if not cleaned:
             return
+        self.last_heard = cleaned[:100]
 
-        # Explicit spoken sleep always returns NOVA to quiet standby
         wake_sub = find_wake_in_stream(cleaned)
         if is_sleep_command(cleaned) or (wake_sub is not None and is_sleep_command(wake_sub)):
             self._enter_sleep(play_audio_cue=True)
@@ -226,7 +237,6 @@ class HandsFreeListener:
                 self._enter_sleep(play_audio_cue=True)
             return
 
-        # Already awake: accept direct follow-ups (and strip optional repeated wake prefix)
         follow_up = wake_sub if wake_sub is not None else cleaned
         if is_sleep_command(follow_up):
             self._enter_sleep(play_audio_cue=True)
@@ -237,18 +247,25 @@ class HandsFreeListener:
             self.on_command(follow_up)
 
     def _run_streaming_vosk_loop(self) -> None:
-        """Continuous zero-gap Vosk microphone stream for instant wake, live partial HUD, and sleep."""
+        """Continuous dual-recognizer Vosk stream: constrained wake spotter + full command decoder."""
         import sounddevice as audio
 
         model, kaldi_cls, vosk_ffi = self.voice.ensure_vosk_model()
         threshold = self.voice.calibrate_noise_floor()
         block_frames = self.voice.sample_rate // 10  # 100ms chunks
-        recognizer = kaldi_cls(model, self.voice.sample_rate)
+        cmd_rec = kaldi_cls(model, self.voice.sample_rate)
+        try:
+            wake_rec = kaldi_cls(model, self.voice.sample_rate, WAKE_GRAMMAR_JSON)
+        except TypeError:
+            wake_rec = cmd_rec
 
         wake_in_utt = False
         wake_detected_at = 0.0
         last_speech_at = time.monotonic()
+        last_partial_change_at = time.monotonic()
+        last_cmd_partial = ""
         last_partial_sent = ""
+        last_reset_at = time.monotonic()
         barge_hits = 0
 
         with audio.RawInputStream(
@@ -267,13 +284,19 @@ class HandsFreeListener:
                 block = bytes(raw_bytes)
                 now = time.monotonic()
                 rms = pcm_rms(block)
+                self.live_level = int(max(0.0, min((rms / max(threshold * 2.0, 1200.0)) * 100.0, 100.0)))
 
                 with self._state_lock:
-                    if self._force_sleep_requested:
+                    if self._force_sleep_requested or self._force_wake_requested:
                         self._force_sleep_requested = False
+                        self._force_wake_requested = False
                         wake_in_utt = False
+                        last_cmd_partial = ""
                         last_partial_sent = ""
-                        recognizer.Reset()
+                        last_partial_change_at = now
+                        cmd_rec.Reset()
+                        if wake_rec is not cmd_rec:
+                            wake_rec.Reset()
 
                 if self._speaking_event.is_set():
                     barge_threshold = max(1600.0, threshold * 2.15)
@@ -284,7 +307,9 @@ class HandsFreeListener:
                             self.voice.stop_speaking()
                             self.set_speaking(False)
                             self._enter_awake(play_audio_cue=False)
-                            recognizer.Reset()
+                            cmd_rec.Reset()
+                            if wake_rec is not cmd_rec:
+                                wake_rec.Reset()
                             if self.on_barge_in is not None:
                                 try:
                                     self.on_barge_in()
@@ -303,13 +328,15 @@ class HandsFreeListener:
                     except Exception:
                         pass
 
-                # Idle timeout while awake -> return quietly to standby & hide overlay
                 with self._state_lock:
                     timed_out = self._awake and not wake_in_utt and self._awake_until > 0 and now >= self._awake_until
                 if timed_out:
                     wake_in_utt = False
+                    last_cmd_partial = ""
                     last_partial_sent = ""
-                    recognizer.Reset()
+                    cmd_rec.Reset()
+                    if wake_rec is not cmd_rec:
+                        wake_rec.Reset()
                     self._enter_sleep(play_audio_cue=True)
                     continue
 
@@ -320,19 +347,46 @@ class HandsFreeListener:
                             self._awake_until = now + self.awake_timeout_seconds
 
                 pcm_ptr = vosk_ffi.from_buffer("char[]", block)
-                accepted = recognizer.AcceptWaveform(pcm_ptr)
+                cmd_acc = cmd_rec.AcceptWaveform(pcm_ptr)
+                wake_acc = wake_rec.AcceptWaveform(pcm_ptr) if (wake_rec is not cmd_rec and not self.is_awake) else False
 
-                if accepted:
-                    final_text = str(json.loads(recognizer.Result()).get("text", "")).strip()
+                if not self.is_awake and not wake_in_utt and wake_rec is not cmd_rec:
+                    w_txt = (
+                        str(json.loads(wake_rec.Result()).get("text", ""))
+                        if wake_acc
+                        else str(json.loads(wake_rec.PartialResult()).get("partial", ""))
+                    )
+                    if find_wake_in_stream(w_txt) is not None:
+                        wake_in_utt = True
+                        wake_detected_at = now
+                        last_partial_change_at = now
+                        self.last_heard = "Hey NOVA"
+                        self._enter_awake(play_audio_cue=True)
+                        wake_rec.Reset()
+                    elif wake_acc or (now - last_reset_at) >= 4.0:
+                        last_reset_at = now
+                        if not last_cmd_partial:
+                            wake_rec.Reset()
+                            cmd_rec.Reset()
+
+                if cmd_acc:
+                    final_text = str(json.loads(cmd_rec.Result()).get("text", "")).strip()
                     was_wake = wake_in_utt
                     wake_in_utt = False
+                    last_cmd_partial = ""
                     last_partial_sent = ""
-                    recognizer.Reset()
+                    last_reset_at = now
+                    cmd_rec.Reset()
+                    if wake_rec is not cmd_rec:
+                        wake_rec.Reset()
                     if final_text:
                         self._dispatch_recognized_text(final_text, was_wake)
                     continue
 
-                partial = str(json.loads(recognizer.PartialResult()).get("partial", "")).strip()
+                partial = str(json.loads(cmd_rec.PartialResult()).get("partial", "")).strip()
+                if partial != last_cmd_partial:
+                    last_cmd_partial = partial
+                    last_partial_change_at = now
                 if partial:
                     if not self.is_awake and not wake_in_utt:
                         if find_wake_in_stream(partial) is not None:
@@ -344,20 +398,26 @@ class HandsFreeListener:
                         clean_partial = shown if shown is not None else partial
                         if clean_partial and clean_partial != last_partial_sent:
                             last_partial_sent = clean_partial
+                            self.last_heard = clean_partial[:100]
                             try:
                                 self.on_partial(clean_partial)
                             except Exception:
                                 pass
 
-                    # Flush utterance promptly once speaker pauses cleanly for ~1.0s
+                    # Flush promptly after speech stabilizes so background static spikes cannot hang it
                     silence_elapsed = now - last_speech_at
+                    partial_idle = now - last_partial_change_at
                     since_wake = (now - wake_detected_at) if wake_in_utt else 2.0
-                    if silence_elapsed >= 1.05 and since_wake >= 0.9:
-                        final_text = str(json.loads(recognizer.FinalResult()).get("text", "")).strip() or partial
+                    if ((silence_elapsed >= 1.0 and partial_idle >= 0.9) or partial_idle >= 1.65) and since_wake >= 0.85:
+                        final_text = str(json.loads(cmd_rec.FinalResult()).get("text", "")).strip() or partial
                         was_wake = wake_in_utt
                         wake_in_utt = False
+                        last_cmd_partial = ""
                         last_partial_sent = ""
-                        recognizer.Reset()
+                        last_reset_at = now
+                        cmd_rec.Reset()
+                        if wake_rec is not cmd_rec:
+                            wake_rec.Reset()
                         self._dispatch_recognized_text(final_text, was_wake)
 
     def _loop(self) -> None:

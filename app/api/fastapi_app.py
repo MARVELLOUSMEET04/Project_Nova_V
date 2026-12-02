@@ -264,6 +264,10 @@ class VoiceTtsRequest(BaseModel):
     voice: str = Field(default=DEFAULT_NEURAL_VOICE, max_length=64)
 
 
+class DesktopMicRequest(BaseModel):
+    device_id: int | None = None
+
+
 _tts_voice_manager: VoiceManager | None = None
 
 
@@ -786,6 +790,7 @@ def update_desktop_settings(
                     else prefs.briefing_hour
                 ),
                 last_briefing_date=prefs.last_briefing_date,
+                audio_input_device=prefs.audio_input_device,
             )
             save_desktop_prefs(updated)
             if "auto_start_windows" in patch:
@@ -916,6 +921,83 @@ def desktop_connect_google(request: Request, authorization: str | None = Header(
         return _default_integrations_status()
     except Exception as error:
         raise HTTPException(status_code=400, detail=str(error)) from None
+
+
+@app.get("/desktop/mics")
+def desktop_list_mics(request: Request, authorization: str | None = Header(default=None)):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Microphone controls are disabled in presentation mode.")
+    getter = _desktop_hooks.get("list_mics")
+    if callable(getter):
+        return getter()
+    vm = _get_tts_voice_manager()
+    try:
+        devices = [
+            {"id": idx, "name": name}
+            for idx, name in vm.list_input_devices()
+            if not any(s in name.lower() for s in ("sound mapper", "primary sound capture"))
+        ]
+    except VoiceUnavailableError:
+        devices = []
+    return {
+        "devices": devices,
+        "selected_device": load_desktop_prefs().audio_input_device,
+        "live_level": 0,
+        "last_heard": "",
+        "hands_free_running": False,
+        "orb_awake": False,
+    }
+
+
+@app.post("/desktop/mics")
+def desktop_set_mic(
+    body: DesktopMicRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Microphone controls are disabled in presentation mode.")
+    client = request.client.host if request.client else "127.0.0.1"
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="Microphone selection can only be changed from the host PC.")
+    setter = _desktop_hooks.get("set_mic")
+    try:
+        if callable(setter):
+            return setter(body.device_id)
+        vm = _get_tts_voice_manager()
+        vm.select_input_device(body.device_id)
+        prefs = load_desktop_prefs()
+        prefs.audio_input_device = vm.input_device
+        save_desktop_prefs(prefs)
+        return {
+            "devices": [{"id": idx, "name": name} for idx, name in vm.list_input_devices()],
+            "selected_device": vm.input_device,
+            "live_level": 0,
+            "last_heard": "",
+            "hands_free_running": False,
+            "orb_awake": False,
+        }
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+
+
+@app.post("/desktop/orb/wake")
+def desktop_wake_orb(request: Request, authorization: str | None = Header(default=None)):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Desktop voice wake is disabled in presentation mode.")
+    client = request.client.host if request.client else "127.0.0.1"
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="Desktop Orb wake must be triggered from the host PC.")
+    waker = _desktop_hooks.get("wake_orb")
+    if callable(waker):
+        return waker()
+    return {"awake": False, "hands_free_running": False}
 
 
 def _auto_save_history(brain: Brain, session_id: str) -> None:

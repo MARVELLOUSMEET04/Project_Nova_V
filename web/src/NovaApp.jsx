@@ -524,6 +524,7 @@ export default function NovaApp() {
   const [integrationsInfo, setIntegrationsInfo] = useState(null);
   const [integrationsLoading, setIntegrationsLoading] = useState(false);
   const [briefingLoading, setBriefingLoading] = useState(false);
+  const [micsInfo, setMicsInfo] = useState(null);
   const [notificationsEnabled, setNotificationsEnabled] = useState(
     () => localStorage.getItem("nova-push-alerts") === "true",
   );
@@ -942,6 +943,23 @@ export default function NovaApp() {
     }
   }, [normalizedUrl, usingFirebase, getBearerToken]);
 
+  const refreshMics = useCallback(async (bearerOverride = "") => {
+    if (usingFirebase) return;
+    try {
+      const bearer = bearerOverride || (await getBearerToken());
+      if (!bearer) return;
+      const response = await fetch(`${normalizedUrl}/desktop/mics`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        cache: "no-store",
+      });
+      if (!response.ok) return;
+      const payload = await response.json();
+      setMicsInfo(payload);
+    } catch {
+      // Optional desktop endpoint
+    }
+  }, [normalizedUrl, usingFirebase, getBearerToken]);
+
   const refreshSessionInfo = useCallback(async (bearer) => {
     if (!bearer) return;
     try {
@@ -1074,6 +1092,7 @@ export default function NovaApp() {
           setError("");
           refreshSessionInfo(bearer);
           refreshDesktopStatus(bearer);
+          refreshMics(bearer);
           refreshHistory(bearer);
         }
       } catch (cause) {
@@ -1101,6 +1120,7 @@ export default function NovaApp() {
     reconnectTick,
     refreshDesktopStatus,
     refreshHistory,
+    refreshMics,
     refreshSessionInfo,
     usingFirebase,
   ]);
@@ -1264,6 +1284,7 @@ export default function NovaApp() {
     setSettingsOpen(true);
     refreshHealthInfo();
     refreshIntegrations();
+    refreshMics();
   }
 
   function closeSettings() {
@@ -1311,6 +1332,44 @@ export default function NovaApp() {
       }
     } catch (cause) {
       setError(cause.message || "Desktop setting update failed.");
+    }
+  }
+
+  async function selectDesktopMic(rawValue) {
+    try {
+      const bearer = await getBearerToken();
+      if (!bearer) return;
+      const deviceId = rawValue === "" ? null : Number(rawValue);
+      const response = await fetch(`${normalizedUrl}/desktop/mics`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: Number.isNaN(deviceId) ? null : deviceId }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || "Could not switch microphone.");
+      setMicsInfo(payload);
+      refreshDesktopStatus(bearer);
+      showNotice("Microphone updated for NOVA voice wake.");
+      setError("");
+    } catch (cause) {
+      setError(cause.message || "Microphone switch failed.");
+    }
+  }
+
+  async function wakeDesktopOrb() {
+    try {
+      const bearer = await getBearerToken();
+      if (!bearer) return;
+      const response = await fetch(`${normalizedUrl}/desktop/orb/wake`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}` },
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.detail || "Could not open NOVA Orb.");
+      refreshDesktopStatus(bearer);
+      showNotice("NOVA Orb listening — speak now!");
+    } catch (cause) {
+      setError(cause.message || "Could not wake NOVA Orb.");
     }
   }
 
@@ -2241,24 +2300,48 @@ export default function NovaApp() {
                 />
               </div>
               {desktopStatus.desktop_runtime && (
-                <div className="toggle-row">
-                  <div>
-                    PC "Hey NOVA" Wake
-                    <span className="toggle-row-sub">
-                      {desktopStatus.hands_free_running ? "Listening in tray" : "Idle"}
-                    </span>
+                <>
+                  <div className="toggle-row">
+                    <div>
+                      PC "Hey NOVA" Wake
+                      <span className="toggle-row-sub">
+                        {desktopStatus.hands_free_running
+                          ? `Listening · Mic level ${desktopStatus.live_mic_level ?? 0}%`
+                          : "Idle"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Toggle PC Hey NOVA wake"
+                      className={`pill-switch ${desktopStatus.auto_start_hands_free ? "on" : ""}`}
+                      onClick={() =>
+                        updateDesktopSetting({
+                          auto_start_hands_free: !desktopStatus.auto_start_hands_free,
+                        })
+                      }
+                    />
                   </div>
-                  <button
-                    type="button"
-                    aria-label="Toggle PC Hey NOVA wake"
-                    className={`pill-switch ${desktopStatus.auto_start_hands_free ? "on" : ""}`}
-                    onClick={() =>
-                      updateDesktopSetting({
-                        auto_start_hands_free: !desktopStatus.auto_start_hands_free,
-                      })
-                    }
-                  />
-                </div>
+                  <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn-glass small"
+                      style={{ flex: 1 }}
+                      onClick={wakeDesktopOrb}
+                    >
+                      Wake Orb Now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glass small"
+                      onClick={() => {
+                        refreshMics();
+                        openSettings();
+                      }}
+                    >
+                      Pick Mic
+                    </button>
+                  </div>
+                </>
               )}
               <div className="toggle-row">
                 <div>
@@ -3331,15 +3414,47 @@ export default function NovaApp() {
 
             <div className="health-card">
               <div className="drawer-header" style={{ marginBottom: 0 }}>
-                <strong style={{ fontSize: "0.86rem" }}>Voice &amp; Neural Speech</strong>
-                <button
-                  type="button"
-                  className="btn-glass small"
-                  onClick={() => speakText("Hello! All NOVA neural voice systems are online and ready.")}
-                >
-                  Test Voice
-                </button>
+                <strong style={{ fontSize: "0.86rem" }}>Voice, Microphone &amp; Neural Speech</strong>
+                <div style={{ display: "flex", gap: "6px" }}>
+                  {desktopStatus?.desktop_runtime && (
+                    <button type="button" className="btn-glass small" onClick={wakeDesktopOrb}>
+                      Wake Orb
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-glass small"
+                    onClick={() => speakText("Hello! All NOVA neural voice systems are online and ready.")}
+                  >
+                    Test Voice
+                  </button>
+                </div>
               </div>
+              {desktopStatus?.desktop_runtime && micsInfo && (
+                <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                  <label htmlFor="mic-device-select" style={{ fontSize: "0.78rem", color: "var(--text-soft)" }}>
+                    Mic
+                  </label>
+                  <select
+                    id="mic-device-select"
+                    className="glass-input"
+                    style={{ flex: 1, minWidth: "180px" }}
+                    value={micsInfo.selected_device ?? ""}
+                    onChange={(e) => selectDesktopMic(e.target.value)}
+                  >
+                    <option value="">Windows Default Microphone</option>
+                    {(micsInfo.devices || []).map((dev) => (
+                      <option key={dev.id} value={String(dev.id)}>
+                        {dev.name}
+                      </option>
+                    ))}
+                  </select>
+                  <span style={{ fontSize: "0.74rem", color: "var(--text-soft)" }}>
+                    Level: {desktopStatus.live_mic_level ?? micsInfo.live_level ?? 0}%
+                    {micsInfo.last_heard ? ` · "${micsInfo.last_heard}"` : ""}
+                  </span>
+                </div>
+              )}
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
                 <label htmlFor="voice-style-select" style={{ fontSize: "0.78rem", color: "var(--text-soft)" }}>
                   Voice

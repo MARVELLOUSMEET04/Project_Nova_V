@@ -37,6 +37,7 @@ class DesktopPrefs:
     auto_morning_briefing: bool = True
     briefing_hour: int = 8
     last_briefing_date: str = ""
+    audio_input_device: int | None = None
 
 
 def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
@@ -49,6 +50,11 @@ def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
                 briefing_hour = max(0, min(23, int(raw_hour)))
             except (TypeError, ValueError):
                 briefing_hour = 8
+            raw_mic = raw.get("audio_input_device")
+            try:
+                audio_input_device = int(raw_mic) if raw_mic is not None and raw_mic != "" else None
+            except (TypeError, ValueError):
+                audio_input_device = None
             return DesktopPrefs(
                 auto_start_web=bool(raw.get("auto_start_web", True)),
                 lan_mode=bool(raw.get("lan_mode", False)),
@@ -59,6 +65,7 @@ def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
                 auto_morning_briefing=bool(raw.get("auto_morning_briefing", True)),
                 briefing_hour=briefing_hour,
                 last_briefing_date=str(raw.get("last_briefing_date", "") or "")[:10],
+                audio_input_device=audio_input_device,
             )
     except (OSError, ValueError):
         pass
