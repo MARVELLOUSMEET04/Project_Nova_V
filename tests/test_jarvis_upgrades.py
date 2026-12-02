@@ -430,6 +430,33 @@ class JarvisPoint3ToolAndOsTests(unittest.TestCase):
         self.assertIn("60%", ex.approve_next(sm))
         self.assertIn("Terminal", ex.approve_next(sm))
 
+    def test_web_index_disables_caching_and_webview_purges_stale_http_cache(self):
+        from app.ui.native_window import _invalidate_stale_http_cache
+
+        client = TestClient(fastapi_app.app, base_url="https://127.0.0.1")
+        with TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            index_file = dist / "index.html"
+            index_file.write_text("<html>v1</html>", encoding="utf-8")
+            with patch.object(fastapi_app, "_WEB_DIST_DIR", dist), patch.object(fastapi_app, "_firebase_project_id", ""):
+                resp = client.get("/")
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("no-store", resp.headers.get("cache-control", ""))
+
+            profile = Path(tmp) / "wv_profile"
+            cache_dir = profile / "EBWebView" / "Default" / "Cache" / "Cache_Data"
+            local_storage = profile / "EBWebView" / "Default" / "Local Storage"
+            cache_dir.mkdir(parents=True)
+            local_storage.mkdir(parents=True)
+            (cache_dir / "f_00001e").write_text("stale js", encoding="utf-8")
+            (local_storage / "keep.txt").write_text("preserve", encoding="utf-8")
+
+            self.assertTrue(_invalidate_stale_http_cache(profile, index_file))
+            self.assertFalse(cache_dir.exists())
+            self.assertTrue((local_storage / "keep.txt").is_file())
+            self.assertFalse(_invalidate_stale_http_cache(profile, index_file))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1189,7 +1189,19 @@ def serve_web_app(request: Request):
     index_path = _WEB_DIST_DIR / "index.html"
     if _firebase_project_id or not index_path.is_file():
         raise HTTPException(status_code=404, detail="Built web interface not found.")
-    return FileResponse(index_path)
+    return FileResponse(
+        index_path,
+        headers={"Cache-Control": "no-store, max-age=0, must-revalidate"},
+    )
+
+
+@app.get("/favicon.ico")
+def serve_favicon(request: Request):
+    _require_secure_transport(request)
+    ico_path = get_asset_path("assets", "nova.ico")
+    if ico_path.is_file():
+        return FileResponse(ico_path, media_type="image/x-icon", headers={"Cache-Control": "no-store"})
+    return Response(status_code=204)
 
 
 @app.get("/assets/{asset_path:path}")
@@ -1206,4 +1218,8 @@ def serve_web_asset(asset_path: str, request: Request):
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Asset not found.")
     media_type, _ = mimetypes.guess_type(str(target))
-    return FileResponse(target, media_type=media_type)
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )

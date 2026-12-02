@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import ctypes
+from hashlib import sha256
 from pathlib import Path
+import shutil
 from typing import Callable
 
-from app.utils.paths import get_app_root
+from app.utils.paths import get_app_root, get_asset_path
 from app.utils.windows_app import DEFAULT_ICON_ICO
+
+
+def _invalidate_stale_http_cache(storage_dir: Path, index_path: Path | None = None) -> bool:
+    """Clear WebView2 HTTP/code disk cache when the bundled web build changes, keeping storage."""
+    target_index = index_path or get_asset_path("web", "dist", "index.html")
+    try:
+        current_digest = sha256(target_index.read_bytes()).hexdigest()
+    except OSError:
+        return False
+
+    stamp_path = storage_dir / ".web_index_sha256"
+    try:
+        if stamp_path.is_file() and stamp_path.read_text(encoding="utf-8").strip() == current_digest:
+            return False
+    except OSError:
+        pass
+
+    for rel in (
+        Path("EBWebView") / "Default" / "Cache",
+        Path("EBWebView") / "Default" / "Code Cache",
+    ):
+        shutil.rmtree(storage_dir / rel, ignore_errors=True)
+
+    try:
+        stamp_path.write_text(current_digest, encoding="utf-8")
+    except OSError:
+        pass
+    return True
 
 
 def _apply_win32_window_icon(window, icon_path: Path) -> None:
@@ -67,6 +97,7 @@ class NativeNovaWindow:
 
         storage_dir = get_app_root() / "data" / "webview2_profile"
         storage_dir.mkdir(parents=True, exist_ok=True)
+        _invalidate_stale_http_cache(storage_dir)
         self._storage_dir = storage_dir
 
         self.window = webview.create_window(
