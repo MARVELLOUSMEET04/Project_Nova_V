@@ -316,21 +316,55 @@ class Brain:
 
     @staticmethod
     def _get_pc_action(message: str) -> tuple[str, str] | None:
-        """Recognize requests for the initial allowlisted desktop actions."""
+        """Recognize requests to open desktop apps, browsers, folders, or websites."""
         normalized = " ".join(message.strip().split()).rstrip(" ?.!")
         normalized = re.sub(
-            r"^(?:(?:can|could|would|will)\s+you\s+|please\s+|help\s+me\s+)+",
+            r"^(?:(?:can|could|would|will)\s+you\s+|please\s+|help\s+me\s+|kindly\s+)+",
             "",
             normalized,
             flags=re.IGNORECASE,
         ).strip()
+        normalized = re.sub(
+            r"\s+(?:please|for\s+me|right\s+now|now|on\s+(?:my|the|this)\s+(?:laptop|pc|computer|desktop))$",
+            "",
+            normalized,
+            flags=re.IGNORECASE,
+        ).strip()
+
         website_match = re.fullmatch(
-            r"(?:open|visit|go to)\s+(?:the\s+)?website\s+(.+)",
+            r"(?:open|visit|go to|launch)\s+(?:the\s+)?website\s+(.+)",
             normalized,
             re.IGNORECASE,
         )
         if website_match:
             return "open_website", website_match.group(1).strip()
+
+        site_shortcuts = {
+            "youtube": "https://www.youtube.com",
+            "gmail": "https://mail.google.com",
+            "google": "https://www.google.com",
+            "github": "https://github.com",
+            "google calendar": "https://calendar.google.com",
+            "google drive": "https://drive.google.com",
+            "chatgpt": "https://chatgpt.com",
+            "whatsapp": "https://web.whatsapp.com",
+        }
+        site_match = re.fullmatch(
+            r"(?:open|launch|start|visit|go to)\s+(?:the\s+|my\s+)?"
+            r"(youtube|gmail|google calendar|google drive|google|github|chatgpt|whatsapp)",
+            normalized,
+            re.IGNORECASE,
+        )
+        if site_match:
+            return "open_website", site_shortcuts[site_match.group(1).lower()]
+
+        domain_match = re.fullmatch(
+            r"(?:open|visit|go to)\s+((?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/[^\s]*)?)",
+            normalized,
+            re.IGNORECASE,
+        )
+        if domain_match:
+            return "open_website", domain_match.group(1).strip()
 
         if re.fullmatch(
             r"(?:open|launch|start)\s+(?:(?:my|the)\s+)?"
@@ -347,9 +381,12 @@ class Brain:
             return "open_project_in_vscode", "project"
 
         match = re.fullmatch(
-            r"(?:open|launch|start)\s+(?:(?:the|my|a)\s+)?"
-            r"(calculator|calc|notepad|file explorer|explorer|vscode|vs\s?code|visual studio code|"
-            r"project(?: folder)?|nova project)",
+            r"(?:open|launch|start|run)\s+(?:(?:the|my|a|an)\s+)?"
+            r"(browser|web browser|internet browser|chrome|google chrome|edge|microsoft edge|firefox|brave|"
+            r"calculator|calc|notepad|file explorer|explorer|vscode|vs\s?code|visual studio code|"
+            r"terminal|windows terminal|command prompt|cmd|powershell|task manager|paint|ms\s?paint|"
+            r"settings|windows settings|camera|clock|project(?: folder)?|nova project)"
+            r"(?:\s+(?:app|application|window))?",
             normalized,
             re.IGNORECASE,
         )
@@ -360,11 +397,19 @@ class Brain:
         if target in {"project", "project folder", "nova project"}:
             return "open_folder", "project"
         aliases = {
+            "web browser": "browser",
+            "internet browser": "browser",
+            "google chrome": "chrome",
+            "microsoft edge": "edge",
             "calc": "calculator",
             "explorer": "file explorer",
             "vs code": "vscode",
             "vscode": "vscode",
             "visual studio code": "vscode",
+            "windows terminal": "terminal",
+            "ms paint": "paint",
+            "mspaint": "paint",
+            "windows settings": "settings",
         }
         return "open_app", aliases.get(target, target)
 

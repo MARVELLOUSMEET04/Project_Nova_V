@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import threading
@@ -248,7 +249,7 @@ class HandsFreeListener:
                 self._enter_sleep(play_audio_cue=True)
             return
 
-        follow_up = wake_sub if wake_sub is not None else cleaned
+        follow_up = (wake_sub if wake_sub is not None else cleaned).strip(" .?!,")
         if is_sleep_command(follow_up):
             self._enter_sleep(play_audio_cue=True)
             return
@@ -262,6 +263,13 @@ class HandsFreeListener:
         import sounddevice as audio
 
         model, kaldi_cls, vosk_ffi = self.voice.ensure_vosk_model()
+        whisper_ready = isinstance(self.voice, VoiceManager) and self.voice.has_whisper()
+        if whisper_ready:
+            threading.Thread(
+                target=self.voice.preload_whisper,
+                daemon=True,
+                name="nova-whisper-preload",
+            ).start()
         cmd_rec = kaldi_cls(model, self.voice.sample_rate)
         try:
             wake_rec = kaldi_cls(model, self.voice.sample_rate, WAKE_GRAMMAR_JSON)
@@ -278,6 +286,50 @@ class HandsFreeListener:
         barge_hits = 0
         failed_devices: set[int] = set()
         failovers = 0
+        pre_roll: deque[bytes] = deque(maxlen=15)
+        utt_chunks: list[bytes] = []
+
+        def _complete_utterance(vosk_text: str, was_wake: bool) -> None:
+            captured_pcm = b"".join(utt_chunks)
+            utt_chunks.clear()
+            if vosk_text and is_sleep_command(vosk_text):
+                self._enter_sleep(play_audio_cue=True)
+                return
+            if whisper_ready and len(captured_pcm) >= 6400:
+                try:
+                    w_spoken = self.voice.transcribe_command_whisper(captured_pcm)
+                except Exception:
+                    w_spoken = ""
+                cleaned_w = " ".join(str(w_spoken or "").strip().split()).strip(" .?!,")
+                if cleaned_w:
+                    if is_sleep_command(cleaned_w):
+                        self._enter_sleep(play_audio_cue=True)
+                        return
+                    if was_wake:
+                        sub = find_wake_in_stream(cleaned_w, allow_bare_nova=False)
+                        if sub is None:
+                            sub = extract_wake_command(cleaned_w, include_aliases=True)
+                        if sub is not None:
+                            sub_clean = sub.strip(" .?!,")
+                            if is_sleep_command(sub_clean):
+                                self._enter_sleep(play_audio_cue=True)
+                                return
+                            if sub_clean:
+                                self.last_heard = sub_clean[:100]
+                                with self._state_lock:
+                                    self._awake_until = time.monotonic() + self.awake_timeout_seconds
+                                self.on_command(sub_clean)
+                            return
+                        if len(cleaned_w) >= 2 and cleaned_w.lower() not in {"hey nova", "ok nova", "okay nova", "nova"}:
+                            self.last_heard = cleaned_w[:100]
+                            with self._state_lock:
+                                self._awake_until = time.monotonic() + self.awake_timeout_seconds
+                            self.on_command(cleaned_w)
+                        return
+                    self._dispatch_recognized_text(cleaned_w, False)
+                    return
+            if vosk_text:
+                self._dispatch_recognized_text(vosk_text, was_wake)
 
         while not self._stop_event.is_set():
             target_dev, capture_rate, capture_ch = self.voice.resolve_stream_config(self.voice.input_device)
@@ -325,6 +377,8 @@ class HandsFreeListener:
                                 last_cmd_partial = ""
                                 last_partial_sent = ""
                                 last_partial_change_at = now
+                                utt_chunks.clear()
+                                pre_roll.clear()
                                 cmd_rec.Reset()
                                 if wake_rec is not cmd_rec:
                                     wake_rec.Reset()
@@ -370,6 +424,8 @@ class HandsFreeListener:
                             wake_in_utt = False
                             last_cmd_partial = ""
                             last_partial_sent = ""
+                            utt_chunks.clear()
+                            pre_roll.clear()
                             cmd_rec.Reset()
                             if wake_rec is not cmd_rec:
                                 wake_rec.Reset()
@@ -381,6 +437,13 @@ class HandsFreeListener:
                             with self._state_lock:
                                 if self._awake:
                                     self._awake_until = now + self.awake_timeout_seconds
+
+                        pre_roll.append(block)
+                        if wake_in_utt or utt_chunks or (self.is_awake and rms >= threshold * 0.65):
+                            if not utt_chunks and len(pre_roll) > 1:
+                                utt_chunks.extend(list(pre_roll)[-6:])
+                            elif len(utt_chunks) < 160:
+                                utt_chunks.append(block)
 
                         decoded_block, agc_gain = apply_envelope_agc(
                             block,
@@ -417,6 +480,7 @@ class HandsFreeListener:
                                 wake_in_utt = True
                                 wake_detected_at = now
                                 last_partial_change_at = now
+                                utt_chunks = list(pre_roll)
                                 self.last_heard = "Hey NOVA"
                                 self._enter_awake(play_audio_cue=True)
                                 wake_rec.Reset()
@@ -441,8 +505,10 @@ class HandsFreeListener:
                             cmd_rec.Reset()
                             if wake_rec is not cmd_rec:
                                 wake_rec.Reset()
-                            if final_text:
-                                self._dispatch_recognized_text(final_text, was_wake)
+                            if final_text or (was_wake and len(utt_chunks) >= 6):
+                                _complete_utterance(final_text, was_wake)
+                            else:
+                                utt_chunks.clear()
                             continue
 
                         partial = str(json.loads(cmd_rec.PartialResult()).get("partial", "")).strip()
@@ -455,6 +521,7 @@ class HandsFreeListener:
                                 last_cmd_partial = ""
                                 last_partial_sent = ""
                                 last_reset_at = now
+                                utt_chunks.clear()
                                 cmd_rec.Reset()
                                 if wake_rec is not cmd_rec:
                                     wake_rec.Reset()
@@ -464,6 +531,7 @@ class HandsFreeListener:
                                 if find_wake_in_stream(partial, allow_bare_nova=False) is not None:
                                     wake_in_utt = True
                                     wake_detected_at = now
+                                    utt_chunks = list(pre_roll)
                                     self._enter_awake(play_audio_cue=True)
                             if (self.is_awake or wake_in_utt) and self.on_partial is not None:
                                 shown = extract_wake_command(partial, include_aliases=True)
@@ -489,7 +557,7 @@ class HandsFreeListener:
                                 cmd_rec.Reset()
                                 if wake_rec is not cmd_rec:
                                     wake_rec.Reset()
-                                self._dispatch_recognized_text(final_text, was_wake)
+                                _complete_utterance(final_text, was_wake)
             except Exception as err:
                 reopen_reason = f"Microphone stream error: {err}"
 

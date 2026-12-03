@@ -420,6 +420,7 @@ class VoiceManager:
         self.tts_voice = self.resolve_voice_name(os.getenv("NOVA_TTS_VOICE", DEFAULT_NEURAL_VOICE))
         self.tts_engine = os.getenv("NOVA_TTS_ENGINE", "auto").strip().lower() or "auto"
         self._whisper_model = None
+        self._whisper_lock = threading.Lock()
         self._vosk_model = None
         self._speak_stop_event = threading.Event()
         self._speak_lock = threading.Lock()
@@ -766,14 +767,21 @@ class VoiceManager:
         )
         if not pcm_data:
             raise VoiceUnavailableError("I didn't hear clear speech. Try again.")
-        return self.transcribe_pcm(boost_speech_pcm(pcm_data))
+        return self.transcribe_pcm(boost_speech_pcm(pcm_data), use_whisper_if_ready=True)
 
-    def transcribe_pcm(self, pcm_data: bytes) -> str:
-        """Transcribe raw 16 kHz mono 16-bit PCM bytes using the configured local engine."""
+    def transcribe_pcm(self, pcm_data: bytes, *, use_whisper_if_ready: bool = False) -> str:
+        """Transcribe raw 16 kHz mono 16-bit PCM bytes using Whisper (when cached) or Vosk."""
         if self.engine == "whisper":
             transcript = self._transcribe_pcm_whisper(pcm_data)
         elif self.engine == "vosk":
-            transcript = self._transcribe_pcm_vosk(pcm_data)
+            transcript = ""
+            if use_whisper_if_ready and self.has_whisper():
+                try:
+                    transcript = self.transcribe_command_whisper(pcm_data)
+                except VoiceUnavailableError:
+                    transcript = ""
+            if not transcript:
+                transcript = self._transcribe_pcm_vosk(pcm_data)
         else:
             raise VoiceUnavailableError("NOVA_STT_ENGINE must be 'whisper' or 'vosk'.")
         if not transcript:
@@ -827,6 +835,80 @@ class VoiceManager:
         if not transcript:
             raise VoiceUnavailableError("I didn't hear clear speech. Try `/listen` again.")
         return transcript
+
+    def has_whisper(self) -> bool:
+        """Return True when faster-whisper is installed and its local model cache is ready."""
+        import importlib.util
+
+        if self._whisper_model is not None:
+            return True
+        if importlib.util.find_spec("faster_whisper") is None:
+            return False
+        cache_directory = get_app_root() / "models" / "whisper-cache"
+        return cache_directory.is_dir() and any(cache_directory.iterdir())
+
+    def preload_whisper(self) -> bool:
+        """Preload cached faster-whisper model on CPU in a thread-safe way."""
+        if self._whisper_model is not None:
+            return True
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            return False
+        cache_directory = get_app_root() / "models" / "whisper-cache"
+        cache_directory.mkdir(parents=True, exist_ok=True)
+        threads = max(1, min(os.cpu_count() or 4, 8))
+        with self._whisper_lock:
+            if self._whisper_model is not None:
+                return True
+            try:
+                self._whisper_model = WhisperModel(
+                    self.whisper_model_name,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=threads,
+                    download_root=str(cache_directory),
+                    local_files_only=True,
+                )
+            except Exception:
+                try:
+                    self._whisper_model = WhisperModel(
+                        self.whisper_model_name,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=threads,
+                        download_root=str(cache_directory),
+                    )
+                except Exception:
+                    return False
+        return self._whisper_model is not None
+
+    def transcribe_command_whisper(self, pcm_data: bytes) -> str:
+        """High-accuracy low-latency Whisper decode for awake voice commands & Studio Mic."""
+        if not pcm_data:
+            return ""
+        try:
+            import numpy as np
+        except ImportError as error:
+            raise VoiceUnavailableError("Whisper requires numpy.") from error
+        if self._whisper_model is None and not self.preload_whisper():
+            raise VoiceUnavailableError("Cached Whisper speech model could not be loaded.")
+        prepared = boost_speech_pcm(pcm_data, min_active_rms=30.0) if ac_rms(pcm_data) < 600.0 else pcm_data
+        audio_samples = np.frombuffer(prepared, dtype=np.int16).astype(np.float32)
+        audio_samples /= 32768.0
+        with self._whisper_lock:
+            segments, _info = self._whisper_model.transcribe(
+                audio_samples,
+                language="en",
+                beam_size=2,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt=(
+                    "Hey NOVA, open browser, Chrome, Edge, YouTube, Gmail, calendar, "
+                    "battery, volume, brightness, go to sleep."
+                ),
+            )
+            return " ".join(segment.text.strip() for segment in segments).strip()
 
     def _transcribe_pcm_whisper(self, pcm_data: bytes) -> str:
         try:

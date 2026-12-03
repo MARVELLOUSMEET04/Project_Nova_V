@@ -595,6 +595,20 @@ class VoiceManagerTests(unittest.TestCase):
         self.assertGreater(g2, g1)
         self.assertGreater(ac_rms(out2), ac_rms(pcm))
 
+    def test_hybrid_whisper_command_decode_path(self):
+        from types import SimpleNamespace
+
+        vm = VoiceManager()
+        mock_model = Mock()
+        mock_model.transcribe.return_value = ([SimpleNamespace(text=" Open browser. ")], Mock())
+        vm._whisper_model = mock_model
+        self.assertTrue(vm.has_whisper())
+
+        pcm = struct.pack("<3200h", *([400 if (i % 4 < 2) else -400 for i in range(3200)]))
+        decoded = vm.transcribe_pcm(pcm, use_whisper_if_ready=True)
+        self.assertEqual(decoded, "Open browser.")
+        mock_model.transcribe.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

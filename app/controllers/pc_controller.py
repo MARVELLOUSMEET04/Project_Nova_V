@@ -41,18 +41,47 @@ class PcController:
             "calculator": ["calc.exe"],
             "notepad": ["notepad.exe"],
             "file explorer": ["explorer.exe"],
+            "paint": ["mspaint.exe"],
+            "task manager": ["taskmgr.exe"],
+            "cmd": ["cmd.exe"],
+            "command prompt": ["cmd.exe"],
+            "powershell": ["powershell.exe"],
+            "settings": ["explorer.exe", "ms-settings:"],
+            "camera": ["explorer.exe", "microsoft.windows.camera:"],
+            "clock": ["explorer.exe", "ms-clock:"],
             "vscode": None,
+            "browser": None,
+            "chrome": None,
+            "edge": None,
+            "firefox": None,
+            "brave": None,
+            "terminal": None,
         }
         self.allowed_folders = {"project": self.project_root}
 
     def open_app(self, name: str) -> str:
         """Launch one application by its approved alias, without a shell."""
         alias = self._normalize(name)
+        if alias not in self.allowed_apps:
+            raise ValueError(f"'{name}' is not an approved app.")
         command = self.allowed_apps.get(alias)
         if command is None:
-            if alias != "vscode":
+            if alias == "vscode":
+                command = [str(self._find_vscode())]
+            elif alias == "terminal":
+                wt_exe = shutil.which("wt.exe")
+                command = [wt_exe] if wt_exe else ["cmd.exe"]
+            elif alias in {"browser", "chrome", "edge", "firefox", "brave"}:
+                browser_exe = self._find_browser(None if alias == "browser" else alias)
+                if browser_exe is not None:
+                    subprocess.Popen([str(browser_exe)], shell=False)
+                    label = "browser" if alias == "browser" else browser_exe.stem
+                    return f"Opened {label}."
+                if alias == "browser" and webbrowser.open("https://www.google.com", new=2):
+                    return "Opened your default browser."
+                raise FileNotFoundError(f"Could not find {alias} installed on this PC.")
+            else:
                 raise ValueError(f"'{name}' is not an approved app.")
-            command = [str(self._find_vscode())]
 
         subprocess.Popen(command, shell=False)
         return f"Opened {alias}."
@@ -210,6 +239,42 @@ class PcController:
         raise FileNotFoundError(
             "VS Code was not found. Install it or set VSCODE_EXE in .env."
         )
+
+    @staticmethod
+    def _find_browser(preferred: str | None = None) -> Path | None:
+        prog_files = os.getenv("PROGRAMFILES", r"C:\Program Files")
+        prog_x86 = os.getenv("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local_app = os.getenv("LOCALAPPDATA", "")
+
+        browser_paths = {
+            "chrome": [
+                Path(prog_files) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                Path(prog_x86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe" if local_app else Path(),
+            ],
+            "edge": [
+                Path(prog_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                Path(prog_files) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ],
+            "brave": [
+                Path(prog_files) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                Path(local_app) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe" if local_app else Path(),
+            ],
+            "firefox": [
+                Path(prog_files) / "Mozilla Firefox" / "firefox.exe",
+                Path(prog_x86) / "Mozilla Firefox" / "firefox.exe",
+            ],
+        }
+        order = [preferred] if preferred in browser_paths else ["chrome", "edge", "brave", "firefox"]
+        for key in order:
+            exe_name = {"chrome": "chrome.exe", "edge": "msedge.exe", "brave": "brave.exe", "firefox": "firefox.exe"}[key]
+            found = shutil.which(exe_name)
+            if found:
+                return Path(found).resolve()
+            for candidate in browser_paths[key]:
+                if str(candidate) and candidate.is_file():
+                    return candidate.resolve()
+        return None
 
     @staticmethod
     def _normalize(name: str) -> str:

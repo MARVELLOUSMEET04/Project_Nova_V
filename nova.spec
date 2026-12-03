@@ -45,7 +45,19 @@ hiddenimports = [
     "aiohttp",
 ]
 
-for pkg in ("webview", "pythonnet", "clr_loader", "vosk", "sounddevice"):
+for pkg in (
+    "webview",
+    "pythonnet",
+    "clr_loader",
+    "vosk",
+    "sounddevice",
+    "faster_whisper",
+    "ctranslate2",
+    "tokenizers",
+    "onnxruntime",
+    "av",
+    "huggingface_hub",
+):
     pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
     datas.extend(pkg_datas)
     binaries.extend(pkg_bins)

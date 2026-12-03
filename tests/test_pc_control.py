@@ -144,6 +144,31 @@ class PcControllerTests(unittest.TestCase):
             self.assertEqual(fallback_reply, "Let's play!")
             chat.assert_called_once()
 
+    @patch("app.brain.brain.chat")
+    @patch("app.controllers.pc_controller.webbrowser.open", return_value=True)
+    @patch("app.controllers.pc_controller.subprocess.Popen")
+    def test_open_browser_chrome_settings_and_sites_execute_without_llm(self, popen, open_browser, chat):
+        controller = PcController()
+        brain = Brain(fallback_provider="none", pc_controller=controller)
+
+        with patch.object(PcController, "_find_browser", return_value=Path("C:/Browser/chrome.exe")):
+            reply = brain.think("open browser please")
+            self.assertEqual(reply, "Opened browser.")
+            popen.assert_called_with([str(Path("C:/Browser/chrome.exe"))], shell=False)
+
+        with patch.object(PcController, "_find_browser", return_value=None):
+            reply_fallback = brain.think("can you open my web browser on my laptop")
+            self.assertEqual(reply_fallback, "Opened your default browser.")
+            open_browser.assert_called_with("https://www.google.com", new=2)
+
+        yt_reply = brain.think("open youtube")
+        self.assertEqual(yt_reply, "Opened https://www.youtube.com in your browser.")
+        open_browser.assert_called_with("https://www.youtube.com", new=2)
+
+        settings_reply = brain.think("open settings")
+        self.assertEqual(settings_reply, "Opened settings.")
+        chat.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
