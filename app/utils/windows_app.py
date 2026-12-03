@@ -38,6 +38,7 @@ class DesktopPrefs:
     briefing_hour: int = 8
     last_briefing_date: str = ""
     audio_input_device: int | None = None
+    audio_input_name: str = ""
 
 
 def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
@@ -66,6 +67,7 @@ def load_desktop_prefs(prefs_path: Path | None = None) -> DesktopPrefs:
                 briefing_hour=briefing_hour,
                 last_briefing_date=str(raw.get("last_briefing_date", "") or "")[:10],
                 audio_input_device=audio_input_device,
+                audio_input_name=str(raw.get("audio_input_name", "") or "")[:120],
             )
     except (OSError, ValueError):
         pass

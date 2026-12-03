@@ -18,7 +18,6 @@ from app.speech.voice_manager import (
     extract_wake_command,
     find_wake_in_stream,
     is_sleep_command,
-    pcm_has_signal,
     pcm_rms,
     play_chime,
 )
@@ -279,7 +278,6 @@ class HandsFreeListener:
             threshold = self.voice.calibrate_noise_floor()
             block_frames = max(256, capture_rate // 10)  # 100ms chunks
             rate_state = None
-            zero_blocks = 0
             reopen_reason = ""
 
             try:
@@ -305,14 +303,6 @@ class HandsFreeListener:
                         )
                         if not block:
                             continue
-
-                        if pcm_has_signal(block):
-                            zero_blocks = 0
-                        else:
-                            zero_blocks += 1
-                            if zero_blocks >= 20 and failovers < 3:
-                                reopen_reason = "Selected microphone returned silent zero frames."
-                                break
 
                         now = time.monotonic()
                         rms = ac_rms(block)
@@ -410,6 +400,11 @@ class HandsFreeListener:
                                 self.last_heard = "Hey NOVA"
                                 self._enter_awake(play_audio_cue=True)
                                 wake_rec.Reset()
+                                # If cmd_rec misheard the wake prefix without an embedded wake word, reset it so trailing speech isn't dropped
+                                if last_cmd_partial and find_wake_in_stream(last_cmd_partial) is None and len(last_cmd_partial.split()) <= 3:
+                                    last_cmd_partial = ""
+                                    last_partial_sent = ""
+                                    cmd_rec.Reset()
                             elif wake_acc or (now - last_reset_at) >= 4.0:
                                 last_reset_at = now
                                 if not last_cmd_partial:

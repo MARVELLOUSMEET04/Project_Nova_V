@@ -472,6 +472,85 @@ class VoiceManagerTests(unittest.TestCase):
                 self.assertIn("ASUS", chosen_name)
                 self.assertEqual(vm.input_device, 15)
 
+        # Verify Bluetooth/USB ID shifts still match stored preferred_name reliably
+        shifted_detailed = [
+            {"id": 19, "name": "Microphone (C-Media(R) Audio)", "hostapi": "Windows WASAPI", "channels": 2, "default_samplerate": 48000},
+            {"id": 20, "name": "Headset (SHKOD AirLits5 Pro)", "hostapi": "Windows WASAPI", "channels": 1, "default_samplerate": 16000},
+            {"id": 21, "name": "AI Noise-cancelling Input (ASUS Utility)", "hostapi": "Windows WASAPI", "channels": 2, "default_samplerate": 48000},
+        ]
+        with patch.object(VoiceManager, "list_input_devices_detailed", return_value=shifted_detailed):
+            vm2 = VoiceManager(input_device=15)
+            with patch.object(vm2, "probe_device_signal", return_value=(True, 18.0)):
+                cid, cname = vm2.pick_best_working_device(
+                    15,
+                    preferred_name="AI Noise-cancelling Input (ASUS Utility)",
+                )
+                self.assertEqual(cid, 21)
+                self.assertEqual(cname, "AI Noise-cancelling Input (ASUS Utility)")
+
+    def test_voice_listen_endpoint_and_audio_input_name_persistence(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from fastapi.testclient import TestClient
+        from starlette.requests import Request
+        import app.api.fastapi_app as fastapi_app
+        from app.speech.voice_manager import VoiceUnavailableError
+        from app.utils.windows_app import DesktopPrefs, load_desktop_prefs, save_desktop_prefs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "desktop_prefs.json"
+            save_desktop_prefs(
+                DesktopPrefs(audio_input_device=21, audio_input_name="AI Noise-cancelling Input (ASUS Utility)"),
+                p,
+            )
+            loaded = load_desktop_prefs(p)
+            self.assertEqual(loaded.audio_input_device, 21)
+            self.assertEqual(loaded.audio_input_name, "AI Noise-cancelling Input (ASUS Utility)")
+
+        token = "t" * 40
+        headers = {"Authorization": f"Bearer {token}"}
+        loopback_req = Request({"type": "http", "scheme": "http", "headers": [], "client": ("127.0.0.1", 55000)})
+        client = TestClient(fastapi_app.app, base_url="https://127.0.0.1")
+        prev_hooks = dict(fastapi_app._desktop_hooks)
+        try:
+            with patch.object(fastapi_app, "_token", token), patch.object(fastapi_app, "_firebase_project_id", ""), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NOVA_PRESENTATION_MODE", None)
+                self.assertEqual(client.post("/voice/listen", json={}, headers=headers).status_code, 403)
+
+                fastapi_app.set_desktop_hooks({"listen_once": lambda **_: "check my battery"})
+                res = fastapi_app.listen_voice_once(
+                    fastapi_app.VoiceListenRequest(max_seconds=6, silence_seconds=1.0),
+                    loopback_req,
+                    headers["Authorization"],
+                )
+                self.assertEqual(res, {"transcript": "check my battery"})
+
+                def _fail(**_):
+                    raise VoiceUnavailableError("I didn't hear clear speech.")
+
+                fastapi_app.set_desktop_hooks({"listen_once": _fail})
+                with self.assertRaises(HTTPException) as ctx_quiet:
+                    fastapi_app.listen_voice_once(
+                        fastapi_app.VoiceListenRequest(),
+                        loopback_req,
+                        headers["Authorization"],
+                    )
+                self.assertEqual(ctx_quiet.exception.status_code, 422)
+
+                with patch.dict(os.environ, {"NOVA_PRESENTATION_MODE": "1"}):
+                    with self.assertRaises(HTTPException) as ctx_pres:
+                        fastapi_app.listen_voice_once(
+                            fastapi_app.VoiceListenRequest(),
+                            loopback_req,
+                            headers["Authorization"],
+                        )
+                    self.assertEqual(ctx_pres.exception.status_code, 403)
+        finally:
+            fastapi_app.set_desktop_hooks(prev_hooks)
+
 
 if __name__ == "__main__":
     unittest.main()

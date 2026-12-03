@@ -525,13 +525,16 @@ class VoiceManager:
         return target, self.sample_rate, 1
 
     def probe_device_signal(self, device_id: int | None, duration_s: float = 0.25) -> tuple[bool, float]:
-        """Briefly open an input device and return (has_non_zero_audio, ac_rms)."""
+        """Open an input device briefly, skip WASAPI warmup block, and return (usable, ac_rms)."""
         try:
             import sounddevice as audio
         except ImportError:
             return False, 0.0
         target, sr, ch = self.resolve_stream_config(device_id)
-        block_frames = max(256, int(sr * max(0.08, duration_s)))
+        block_frames = max(256, int(sr * min(0.12, max(0.08, duration_s / 2.0))))
+        best_rms = 0.0
+        had_signal = False
+        rate_state = None
         try:
             with audio.RawInputStream(
                 samplerate=sr,
@@ -540,9 +543,14 @@ class VoiceManager:
                 dtype="int16",
                 device=target,
             ) as stream:
-                raw_bytes, _overflow = stream.read(block_frames)
-            pcm, _ = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch)
-            return pcm_has_signal(pcm), ac_rms(pcm)
+                for _ in range(3):
+                    raw_bytes, _overflow = stream.read(block_frames)
+                    pcm, rate_state = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch, state=rate_state)
+                    if pcm_has_signal(pcm):
+                        had_signal = True
+                        best_rms = max(best_rms, ac_rms(pcm))
+            # Non-DirectSound WASAPI/MME streams that open cleanly may read 0.0 only during DSP silence gating
+            return True, (best_rms if had_signal else 0.0)
         except Exception:
             return False, 0.0
 
@@ -550,15 +558,29 @@ class VoiceManager:
         self,
         preferred_id: int | None = None,
         *,
+        preferred_name: str = "",
         exclude_ids: set[int] | None = None,
     ) -> tuple[int | None, str]:
-        """Select a live non-zero input device, migrating off dead DirectSound/WDM-KS/noisy mics."""
+        """Select a working input device, preserving name match across Bluetooth/USB ID shifts."""
         excluded = set(exclude_ids or ())
         try:
             detailed = {int(item["id"]): item for item in self.list_input_devices_detailed()}
             clean = [item for item in self.list_clean_input_devices() if int(item["id"]) not in excluded]
         except VoiceUnavailableError:
             return self.input_device, "Windows default microphone"
+
+        target_name = " ".join(str(preferred_name or "").lower().split())
+        if target_name:
+            prefix = target_name[:24]
+            for item in clean:
+                cand_id = int(item["id"])
+                cand_name = str(item["name"])
+                cand_norm = " ".join(cand_name.lower().split())
+                if cand_norm == target_name or (prefix and cand_norm.startswith(prefix)):
+                    ok, _rms = self.probe_device_signal(cand_id)
+                    if ok:
+                        self.input_device = cand_id
+                        return cand_id, cand_name
 
         clean_ids = {int(item["id"]) for item in clean}
         if preferred_id is not None and preferred_id not in excluded and preferred_id in detailed:
@@ -597,7 +619,6 @@ class VoiceManager:
             cand_id = int(item["id"])
             ok, rms_val = self.probe_device_signal(cand_id)
             if ok and (rms_val < 380.0 or cand_id in clean_ids):
-                # Prefer clean quiet mics; accept higher floor only if nothing cleaner works
                 if rms_val < 380.0:
                     self.input_device = cand_id
                     return cand_id, str(item["name"])
@@ -698,7 +719,7 @@ class VoiceManager:
         )
         if not pcm_data:
             raise VoiceUnavailableError("I didn't hear clear speech. Try again.")
-        return self.transcribe_pcm(pcm_data)
+        return self.transcribe_pcm(boost_speech_pcm(pcm_data))
 
     def transcribe_pcm(self, pcm_data: bytes) -> str:
         """Transcribe raw 16 kHz mono 16-bit PCM bytes using the configured local engine."""

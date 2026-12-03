@@ -138,6 +138,7 @@ class NovaZeroClickRuntime:
         self._stop_event = threading.Event()
         self._reminder_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._listen_lock = threading.Lock()
         self._started = False
         self._recovery_count = 0
         self._last_recovery_at: str | None = None
@@ -177,6 +178,7 @@ class NovaZeroClickRuntime:
             "start_ollama": self.start_ollama,
             "enable_phone_connect": self.enable_phone_connect,
             "stop_speaking": self.voice.stop_speaking,
+            "listen_once": self.listen_once,
             "get_briefing": self.get_briefing,
             "get_integrations": self.get_integrations,
             "connect_google": self.connect_google,
@@ -203,9 +205,16 @@ class NovaZeroClickRuntime:
         if self.prefs.auto_start_hands_free:
             if self._owns_voice and hasattr(self.voice, "pick_best_working_device"):
                 try:
-                    best_id, best_name = self.voice.pick_best_working_device(self.prefs.audio_input_device)
-                    if best_id is not None and best_id != self.prefs.audio_input_device:
+                    best_id, best_name = self.voice.pick_best_working_device(
+                        self.prefs.audio_input_device,
+                        preferred_name=self.prefs.audio_input_name,
+                    )
+                    if best_id is not None and (
+                        best_id != self.prefs.audio_input_device
+                        or best_name != self.prefs.audio_input_name
+                    ):
                         self.prefs.audio_input_device = best_id
+                        self.prefs.audio_input_name = best_name
                         save_desktop_prefs(self.prefs, self.prefs_path)
                         self.last_status = f"Auto-selected working mic: {best_name}"
                 except Exception:
@@ -277,6 +286,7 @@ class NovaZeroClickRuntime:
 
     def _on_mic_changed(self, device_id: int | None, device_name: str) -> None:
         self.prefs.audio_input_device = device_id
+        self.prefs.audio_input_name = str(device_name or "")
         try:
             save_desktop_prefs(self.prefs, self.prefs_path)
         except Exception:
@@ -546,6 +556,7 @@ class NovaZeroClickRuntime:
         """Switch NOVA's active microphone device, persist preference, and restart listener."""
         selected_name = self.voice.select_input_device(device_id)
         self.prefs.audio_input_device = self.voice.input_device
+        self.prefs.audio_input_name = "" if device_id is None else str(selected_name or "")
         save_desktop_prefs(self.prefs, self.prefs_path)
         if self.hands_free_running:
             self.set_hands_free(False)
@@ -554,8 +565,42 @@ class NovaZeroClickRuntime:
         self._notify_ui()
         return self.list_mics()
 
+    def listen_once(self, max_seconds: int = 8, silence_seconds: float = 1.1) -> str:
+        """Capture and transcribe one offline utterance from Studio's Mic button safely."""
+        with self._listen_lock:
+            self.voice.stop_speaking()
+            if self._owns_voice and hasattr(self.voice, "pick_best_working_device"):
+                try:
+                    best_id, best_name = self.voice.pick_best_working_device(
+                        self.voice.input_device,
+                        preferred_name=self.prefs.audio_input_name,
+                    )
+                    if best_id is not None and (
+                        best_id != self.prefs.audio_input_device
+                        or best_name != self.prefs.audio_input_name
+                    ):
+                        self.prefs.audio_input_device = best_id
+                        self.prefs.audio_input_name = best_name
+                        save_desktop_prefs(self.prefs, self.prefs_path)
+                except Exception:
+                    pass
+            was_running = self.hands_free_running
+            if was_running:
+                self.set_hands_free(False)
+            try:
+                return self.voice.listen_vad(
+                    max_seconds=max_seconds,
+                    silence_seconds=silence_seconds,
+                )
+            finally:
+                if was_running:
+                    self.set_hands_free(True)
+
     def wake_orb(self) -> dict:
         """Pop the floating Orb HUD awake immediately so user can speak right away."""
+        if not self.prefs.auto_start_hands_free:
+            self.prefs.auto_start_hands_free = True
+            save_desktop_prefs(self.prefs, self.prefs_path)
         if not self.hands_free_running:
             self.set_hands_free(True)
         if self._hands_free is not None:

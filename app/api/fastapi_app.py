@@ -268,6 +268,11 @@ class DesktopMicRequest(BaseModel):
     device_id: int | None = None
 
 
+class VoiceListenRequest(BaseModel):
+    max_seconds: int = Field(default=8, ge=2, le=20)
+    silence_seconds: float = Field(default=1.1, ge=0.4, le=3.0)
+
+
 _tts_voice_manager: VoiceManager | None = None
 
 
@@ -1250,6 +1255,35 @@ def web_read(body: WebReadRequest, request: Request, authorization: str | None =
     except Exception:
         raise HTTPException(status_code=502, detail="Web reader failed to fetch the requested page.") from None
     return {"content": output, "mode": mode}
+
+
+@app.post("/voice/listen")
+def listen_voice_once(
+    body: VoiceListenRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    _require_secure_transport(request)
+    _authorize(authorization)
+    if _presentation_mode_enabled():
+        raise HTTPException(status_code=403, detail="Offline microphone capture is disabled in presentation mode.")
+    client = request.client.host if request.client else "127.0.0.1"
+    if not _is_loopback(client):
+        raise HTTPException(status_code=403, detail="Host microphone capture is only available on the local PC.")
+    listener = _desktop_hooks.get("listen_once")
+    try:
+        if callable(listener):
+            transcript = listener(max_seconds=body.max_seconds, silence_seconds=body.silence_seconds)
+        else:
+            transcript = _get_tts_voice_manager().listen_vad(
+                max_seconds=body.max_seconds,
+                silence_seconds=body.silence_seconds,
+            )
+    except VoiceUnavailableError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    except Exception:
+        raise HTTPException(status_code=502, detail="Offline speech recognition failed.") from None
+    return {"transcript": str(transcript or "").strip()}
 
 
 @app.post("/voice/tts")

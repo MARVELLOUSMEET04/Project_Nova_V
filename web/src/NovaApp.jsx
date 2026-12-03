@@ -1824,7 +1824,47 @@ export default function NovaApp() {
 
   sendTextRef.current = sendText;
 
-  function togglePushToTalk() {
+  async function togglePushToTalk() {
+    const canUseBackendVoice = Boolean(
+      desktopStatus?.desktop_runtime || isLoopbackHost(window.location.hostname || "localhost"),
+    );
+    if (canUseBackendVoice && !usingFirebase) {
+      if (listening) return;
+      stopSpeaking();
+      setError("");
+      setListening(true);
+      try {
+        const bearer = await getBearerToken();
+        if (!bearer) {
+          throw new Error("Connect to NOVA before using voice input.");
+        }
+        const response = await fetch(`${normalizedUrl}/voice/listen`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearer}`,
+          },
+          body: JSON.stringify({ max_seconds: 8, silence_seconds: 1.1 }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(payload.detail || "Could not recognize speech.");
+        }
+        const spoken = String(payload.transcript || "").trim();
+        if (spoken) {
+          setDraft(spoken);
+          sendTextRef.current?.(spoken);
+        } else {
+          setError("Didn't catch clear speech — try speaking closer to your mic.");
+        }
+      } catch (cause) {
+        setError(cause?.message || "Offline speech recognition failed.");
+      } finally {
+        setListening(false);
+      }
+      return;
+    }
+
     if (!SpeechRecognitionApi) {
       setError("Voice input requires Edge or Chrome speech recognition support.");
       return;
@@ -2417,7 +2457,7 @@ export default function NovaApp() {
                 />
               </div>
             )}
-            {SpeechRecognitionApi && (
+            {SpeechRecognitionApi && !desktopStatus?.desktop_runtime && (
               <div className="toggle-row">
                 <span>Browser "Hey NOVA"</span>
                 <button
@@ -2959,15 +2999,15 @@ export default function NovaApp() {
                     </button>
                   </>
                 )}
-                {SpeechRecognitionApi && (
+                {(SpeechRecognitionApi || desktopStatus?.desktop_runtime || isLoopbackHost(window.location.hostname || "localhost")) && (
                   <button
                     type="button"
                     className={`btn-glass small ${listening ? "mic-pulse" : ""}`}
                     onClick={togglePushToTalk}
                     disabled={thinking || !readyToChat}
-                    title="Voice command"
+                    title="Offline voice command (local mic)"
                   >
-                    {listening ? "Stop Mic" : "Mic"}
+                    {listening ? "Listening..." : "Mic"}
                   </button>
                 )}
               </div>
