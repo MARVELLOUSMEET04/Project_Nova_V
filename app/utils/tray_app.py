@@ -124,6 +124,7 @@ class NovaZeroClickRuntime:
         self.prefs_path = prefs_path
         self.startup_dir = startup_dir
         self.prefs = load_desktop_prefs(prefs_path)
+        self._owns_voice = voice is None
         self.voice = voice or VoiceManager(input_device=self.prefs.audio_input_device)
         self.web_bridge = web_bridge or WebBridgeServer(self.brain, lan_mode=self.prefs.lan_mode)
         self.on_notify = on_notify
@@ -200,6 +201,15 @@ class NovaZeroClickRuntime:
             self.executor.submit(_deferred_ollama_start)
 
         if self.prefs.auto_start_hands_free:
+            if self._owns_voice and hasattr(self.voice, "pick_best_working_device"):
+                try:
+                    best_id, best_name = self.voice.pick_best_working_device(self.prefs.audio_input_device)
+                    if best_id is not None and best_id != self.prefs.audio_input_device:
+                        self.prefs.audio_input_device = best_id
+                        save_desktop_prefs(self.prefs, self.prefs_path)
+                        self.last_status = f"Auto-selected working mic: {best_name}"
+                except Exception:
+                    pass
             self.set_hands_free(True)
 
         if self._reminder_store is not None:
@@ -241,6 +251,7 @@ class NovaZeroClickRuntime:
                 on_partial=self.overlay.set_transcript,
                 on_level=self.overlay.set_level,
                 on_barge_in=self._on_hands_free_barge_in,
+                on_mic_changed=self._on_mic_changed,
             )
             try:
                 listener.start()
@@ -263,6 +274,15 @@ class NovaZeroClickRuntime:
         listener = self._hands_free
         if listener is not None:
             listener.force_sleep()
+
+    def _on_mic_changed(self, device_id: int | None, device_name: str) -> None:
+        self.prefs.audio_input_device = device_id
+        try:
+            save_desktop_prefs(self.prefs, self.prefs_path)
+        except Exception:
+            pass
+        self.last_status = f"Switched microphone to: {device_name}"
+        self._notify_ui()
 
     def _on_hands_free_barge_in(self) -> None:
         self.brain.request_stop()
@@ -481,20 +501,37 @@ class NovaZeroClickRuntime:
     def list_mics(self) -> dict:
         """List clean Windows input microphones plus live wake-listener signal level."""
         cleaned: list[dict[str, object]] = []
-        seen_names: set[str] = set()
-        try:
-            raw_devices = self.voice.list_input_devices()
-        except VoiceUnavailableError:
-            raw_devices = []
-        for idx, name in raw_devices:
-            lowered = name.lower()
-            if any(skip in lowered for skip in ("sound mapper", "primary sound capture")):
-                continue
-            key = " ".join(lowered.split())
-            if key in seen_names:
-                continue
-            seen_names.add(key)
-            cleaned.append({"id": idx, "name": name})
+        cleaner = getattr(self.voice, "list_clean_input_devices", None)
+        if callable(cleaner):
+            try:
+                cleaned = [
+                    {
+                        "id": item["id"],
+                        "name": (
+                            f"{item['name']} [{item['hostapi'].replace('Windows ', '')}]"
+                            if item.get("hostapi")
+                            else str(item["name"])
+                        ),
+                    }
+                    for item in cleaner()
+                ]
+            except VoiceUnavailableError:
+                cleaned = []
+        else:
+            seen_names: set[str] = set()
+            try:
+                raw_devices = self.voice.list_input_devices()
+            except VoiceUnavailableError:
+                raw_devices = []
+            for idx, name in raw_devices:
+                lowered = name.lower()
+                if any(skip in lowered for skip in ("sound mapper", "primary sound capture")):
+                    continue
+                key = " ".join(lowered.split())
+                if key in seen_names:
+                    continue
+                seen_names.add(key)
+                cleaned.append({"id": idx, "name": name})
         listener = self._hands_free
         return {
             "devices": cleaned,
@@ -659,7 +696,9 @@ def run_tray_application(open_immediately: bool = True) -> None:
     CMD_TOGGLE_LAN = 1005
     CMD_TOGGLE_HANDSFREE = 1006
     CMD_START_OLLAMA = 1007
+    CMD_WAKE_ORB = 1008
     CMD_EXIT = 1099
+    HOTKEY_WAKE_ORB = 9001
 
     hwnd_holder: dict[str, int] = {"hwnd": 0}
     hicon_holder: dict[str, int] = {"hicon": 0}
@@ -759,6 +798,7 @@ def run_tray_application(open_immediately: bool = True) -> None:
         status = runtime.get_status()
         menu = win32gui.CreatePopupMenu()
         win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_OPEN_UI, "Open NOVA")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, CMD_WAKE_ORB, "Wake Floating Orb (Alt+Shift+N)")
         try:
             win32gui.SetMenuDefaultItem(menu, 0, True)
         except Exception:
@@ -819,6 +859,8 @@ def run_tray_application(open_immediately: bool = True) -> None:
                 cmd = win32api.LOWORD(wparam)
                 if cmd == CMD_OPEN_UI:
                     runtime.executor.submit(_focus_or_open_ui)
+                elif cmd == CMD_WAKE_ORB:
+                    runtime.executor.submit(runtime.wake_orb)
                 elif cmd == CMD_COPY_LAN:
                     lan_url = runtime.get_status().get("lan_url")
                     if lan_url:
@@ -844,6 +886,13 @@ def run_tray_application(open_immediately: bool = True) -> None:
                 elif cmd == CMD_EXIT:
                     _request_exit()
                 return 0
+            if msg == win32con.WM_HOTKEY and wparam == HOTKEY_WAKE_ORB:
+                listener = runtime._hands_free
+                if listener is not None and listener.is_awake:
+                    runtime.executor.submit(listener.force_sleep)
+                else:
+                    runtime.executor.submit(runtime.wake_orb)
+                return 0
             if msg == wm_taskbar_created:
                 _register_tray_icon()
                 return 0
@@ -851,6 +900,10 @@ def run_tray_application(open_immediately: bool = True) -> None:
                 win32gui.DestroyWindow(hwnd)
                 return 0
             if msg == win32con.WM_DESTROY:
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(hwnd, HOTKEY_WAKE_ORB)
+                except Exception:
+                    pass
                 try:
                     win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 0))
                 except Exception:
@@ -897,6 +950,11 @@ def run_tray_application(open_immediately: bool = True) -> None:
         hicon_holder["hicon"] = hicon
 
         _register_tray_icon()
+        try:
+            # Global Alt+Shift+N shortcut to wake/sleep the Orb from anywhere on Windows
+            ctypes.windll.user32.RegisterHotKey(hwnd, HOTKEY_WAKE_ORB, 0x0001 | 0x0004, 0x4E)
+        except Exception:
+            pass
         tray_ready.set()
         win32gui.PumpMessages()
 
@@ -914,6 +972,21 @@ def run_tray_application(open_immediately: bool = True) -> None:
 
     threading.Thread(target=_watch_wake_event, daemon=True, name="nova-wake-watcher").start()
 
+    if runtime.prefs.auto_start_windows:
+        try:
+            set_windows_startup(True, project_root=app_root, startup_dir=runtime.startup_dir)
+        except Exception:
+            pass
+
+    def _retry_tray_registration() -> None:
+        for _ in range(12):
+            if tray_state["added"] or stop_watch.wait(2.5):
+                return
+            _register_tray_icon()
+
+    if not tray_state["added"]:
+        threading.Thread(target=_retry_tray_registration, daemon=True, name="nova-tray-retry").start()
+
     runtime.start()
     _log_event(
         f"Runtime started: web_running={runtime.web_bridge.is_running}, url={runtime.web_bridge.base_url}, lan={runtime.web_bridge.lan_url}, status={runtime.last_status}"
@@ -927,7 +1000,7 @@ def run_tray_application(open_immediately: bool = True) -> None:
             paired_url,
             hidden=not open_immediately,
             icon_path=DEFAULT_ICON_ICO,
-            should_hide_on_close=lambda: tray_state["added"],
+            should_hide_on_close=lambda: bool(tray_state["added"] or runtime.hands_free_running),
         )
         native_holder["window"] = native_window
         if not open_immediately:

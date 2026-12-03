@@ -208,7 +208,10 @@ def set_windows_startup(
 
 
 def is_windows_startup_enabled(startup_dir: Path | None = None) -> bool:
-    return (resolve_startup_dir(startup_dir) / "NOVA.lnk").is_file()
+    try:
+        return (resolve_startup_dir(startup_dir) / "NOVA.lnk").is_file()
+    except OSError:
+        return False
 
 
 def install_nova_shortcuts(

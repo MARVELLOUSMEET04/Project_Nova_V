@@ -934,11 +934,25 @@ def desktop_list_mics(request: Request, authorization: str | None = Header(defau
         return getter()
     vm = _get_tts_voice_manager()
     try:
-        devices = [
-            {"id": idx, "name": name}
-            for idx, name in vm.list_input_devices()
-            if not any(s in name.lower() for s in ("sound mapper", "primary sound capture"))
-        ]
+        cleaner = getattr(vm, "list_clean_input_devices", None)
+        if callable(cleaner):
+            devices = [
+                {
+                    "id": item["id"],
+                    "name": (
+                        f"{item['name']} [{item['hostapi'].replace('Windows ', '')}]"
+                        if item.get("hostapi")
+                        else str(item["name"])
+                    ),
+                }
+                for item in cleaner()
+            ]
+        else:
+            devices = [
+                {"id": idx, "name": name}
+                for idx, name in vm.list_input_devices()
+                if not any(s in name.lower() for s in ("sound mapper", "primary sound capture"))
+            ]
     except VoiceUnavailableError:
         devices = []
     return {

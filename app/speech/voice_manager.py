@@ -234,6 +234,116 @@ def pcm_rms(pcm_bytes: bytes) -> float:
     return math.sqrt(mean_square)
 
 
+def ac_rms(pcm_bytes: bytes) -> float:
+    """Compute DC-offset-removed AC RMS amplitude for 16-bit signed mono PCM audio."""
+    sample_count = len(pcm_bytes) // 2
+    if sample_count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
+    mean = sum(samples) / sample_count
+    mean_square = sum((sample - mean) ** 2 for sample in samples) / sample_count
+    return math.sqrt(mean_square)
+
+
+def pcm_has_signal(pcm_bytes: bytes) -> bool:
+    """Return True if 16-bit PCM block contains any non-zero sample values."""
+    sample_count = len(pcm_bytes) // 2
+    if sample_count == 0:
+        return False
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
+    return any(sample != 0 for sample in samples)
+
+
+def boost_speech_pcm(
+    pcm_bytes: bytes,
+    *,
+    target_rms: float = 1800.0,
+    max_gain: float = 5.0,
+    min_active_rms: float = 35.0,
+) -> bytes:
+    """Strip DC bias and gently amplify quiet speech without clipping before Vosk decoding."""
+    sample_count = len(pcm_bytes) // 2
+    if sample_count == 0:
+        return pcm_bytes
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
+    mean = sum(samples) / sample_count
+    centered = [sample - mean for sample in samples]
+    rms = math.sqrt(sum(val * val for val in centered) / sample_count)
+    peak = max(abs(val) for val in centered)
+    if peak < 1.0:
+        return pcm_bytes
+    if rms < min_active_rms:
+        if abs(mean) < 8.0:
+            return pcm_bytes
+        return struct.pack(
+            f"<{sample_count}h",
+            *[max(-32767, min(32767, int(round(val)))) for val in centered],
+        )
+    gain = min(max_gain, target_rms / rms, 28000.0 / peak)
+    if gain <= 1.05 and abs(mean) < 8.0:
+        return pcm_bytes
+    gain = max(1.0, gain)
+    return struct.pack(
+        f"<{sample_count}h",
+        *[max(-32767, min(32767, int(round(val * gain)))) for val in centered],
+    )
+
+
+def downsample_pcm_16k(
+    pcm_bytes: bytes,
+    src_rate: int,
+    *,
+    channels: int = 1,
+    state: object = None,
+) -> tuple[bytes, object]:
+    """Convert mono/stereo PCM from a hardware capture rate (e.g. 48 kHz WASAPI) to 16 kHz mono."""
+    if not pcm_bytes:
+        return b"", state
+    ch = max(1, int(channels or 1))
+    mono_bytes = pcm_bytes
+    if ch > 1:
+        frame_bytes = 2 * ch
+        frames = len(pcm_bytes) // frame_bytes
+        if frames == 0:
+            return b"", state
+        unpacked = struct.unpack(f"<{frames * ch}h", pcm_bytes[: frames * frame_bytes])
+        mono_samples = [
+            int(sum(unpacked[idx * ch : (idx + 1) * ch]) / ch)
+            for idx in range(frames)
+        ]
+        mono_bytes = struct.pack(f"<{frames}h", *mono_samples)
+
+    rate = int(src_rate or 16_000)
+    if rate <= 0 or rate == 16_000:
+        return mono_bytes, state
+
+    try:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            import audioop
+
+        converted, next_state = audioop.ratecv(mono_bytes, 2, 1, rate, 16_000, state)
+        return converted, next_state
+    except Exception:
+        sample_count = len(mono_bytes) // 2
+        if sample_count <= 1:
+            return mono_bytes, state
+        samples = struct.unpack(f"<{sample_count}h", mono_bytes[: sample_count * 2])
+        out_count = max(1, int(round(sample_count * 16_000 / rate)))
+        step = (sample_count - 1) / max(1, out_count - 1) if out_count > 1 else 0.0
+        resampled: list[int] = []
+        for idx in range(out_count):
+            pos = idx * step
+            lo = int(pos)
+            hi = min(sample_count - 1, lo + 1)
+            frac = pos - lo
+            val = samples[lo] + (samples[hi] - samples[lo]) * frac
+            resampled.append(max(-32767, min(32767, int(round(val)))))
+        return struct.pack(f"<{out_count}h", *resampled), state
+
+
 class VoiceManager:
     """Capture speech utterances and speak replies with local libraries."""
 
@@ -298,6 +408,209 @@ class VoiceManager:
             if int(device["max_input_channels"]) > 0
         ]
 
+    @staticmethod
+    def list_input_devices_detailed() -> list[dict[str, object]]:
+        """Return input devices annotated with Windows host API and default sample rate."""
+        try:
+            import sounddevice as audio
+        except ImportError as error:
+            raise VoiceUnavailableError("Microphone support is not installed.") from error
+        hostapis = audio.query_hostapis()
+        items: list[dict[str, object]] = []
+        for index, device in enumerate(audio.query_devices()):
+            channels = int(device.get("max_input_channels") or 0)
+            if channels <= 0:
+                continue
+            api_idx = int(device.get("hostapi") or 0)
+            api_name = (
+                str(hostapis[api_idx].get("name", ""))
+                if 0 <= api_idx < len(hostapis)
+                else ""
+            )
+            items.append(
+                {
+                    "id": index,
+                    "name": str(device["name"]),
+                    "hostapi": api_name,
+                    "channels": channels,
+                    "default_samplerate": int(round(float(device.get("default_samplerate") or 16_000))),
+                }
+            )
+        return items
+
+    @classmethod
+    def list_clean_input_devices(cls) -> list[dict[str, object]]:
+        """Filter out dead DirectSound / unsupported WDM-KS endpoints and prefer WASAPI over MME."""
+        detailed = cls.list_input_devices_detailed()
+        if not detailed:
+            return []
+
+        def _is_usable_hostapi(api: str) -> bool:
+            low = api.lower()
+            return "wdm-ks" not in low and "directsound" not in low
+
+        filtered = [item for item in detailed if _is_usable_hostapi(str(item["hostapi"]))]
+        if not filtered:
+            filtered = [item for item in detailed if "wdm-ks" not in str(item["hostapi"]).lower()]
+        if not filtered:
+            filtered = list(detailed)
+
+        cleaned: list[dict[str, object]] = []
+        by_prefix: dict[str, int] = {}
+        for item in filtered:
+            raw_name = str(item["name"])
+            norm = " ".join(raw_name.lower().split())
+            if not norm or norm == "input ()":
+                continue
+            if any(skip in norm for skip in ("sound mapper", "primary sound capture")):
+                continue
+            prefix = norm[:28]
+            is_wasapi = "wasapi" in str(item["hostapi"]).lower()
+            if prefix in by_prefix:
+                existing_idx = by_prefix[prefix]
+                existing_wasapi = "wasapi" in str(cleaned[existing_idx]["hostapi"]).lower()
+                if is_wasapi and not existing_wasapi:
+                    cleaned[existing_idx] = {
+                        "id": int(item["id"]),
+                        "name": raw_name,
+                        "hostapi": str(item["hostapi"]),
+                    }
+                continue
+            by_prefix[prefix] = len(cleaned)
+            cleaned.append(
+                {
+                    "id": int(item["id"]),
+                    "name": raw_name,
+                    "hostapi": str(item["hostapi"]),
+                }
+            )
+        return cleaned
+
+    def resolve_stream_config(self, device_id: int | None = None) -> tuple[int | None, int, int]:
+        """Resolve a working (device_id, sample_rate, channels) tuple for PortAudio capture."""
+        target = self.input_device if device_id is None else device_id
+        try:
+            import sounddevice as audio
+        except ImportError:
+            return target, self.sample_rate, 1
+
+        try:
+            audio.check_input_settings(
+                device=target,
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+            )
+            return target, self.sample_rate, 1
+        except Exception:
+            pass
+
+        try:
+            info = audio.query_devices(target, "input") if target is not None else audio.query_devices(kind="input")
+            native_rate = int(round(float(info.get("default_samplerate") or 48_000)))
+            max_ch = max(1, int(info.get("max_input_channels") or 1))
+            for ch in (1, min(2, max_ch)):
+                try:
+                    audio.check_input_settings(
+                        device=target,
+                        samplerate=native_rate,
+                        channels=ch,
+                        dtype="int16",
+                    )
+                    return target, native_rate, ch
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return target, self.sample_rate, 1
+
+    def probe_device_signal(self, device_id: int | None, duration_s: float = 0.25) -> tuple[bool, float]:
+        """Briefly open an input device and return (has_non_zero_audio, ac_rms)."""
+        try:
+            import sounddevice as audio
+        except ImportError:
+            return False, 0.0
+        target, sr, ch = self.resolve_stream_config(device_id)
+        block_frames = max(256, int(sr * max(0.08, duration_s)))
+        try:
+            with audio.RawInputStream(
+                samplerate=sr,
+                blocksize=block_frames,
+                channels=ch,
+                dtype="int16",
+                device=target,
+            ) as stream:
+                raw_bytes, _overflow = stream.read(block_frames)
+            pcm, _ = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch)
+            return pcm_has_signal(pcm), ac_rms(pcm)
+        except Exception:
+            return False, 0.0
+
+    def pick_best_working_device(
+        self,
+        preferred_id: int | None = None,
+        *,
+        exclude_ids: set[int] | None = None,
+    ) -> tuple[int | None, str]:
+        """Select a live non-zero input device, migrating off dead DirectSound/WDM-KS/noisy mics."""
+        excluded = set(exclude_ids or ())
+        try:
+            detailed = {int(item["id"]): item for item in self.list_input_devices_detailed()}
+            clean = [item for item in self.list_clean_input_devices() if int(item["id"]) not in excluded]
+        except VoiceUnavailableError:
+            return self.input_device, "Windows default microphone"
+
+        clean_ids = {int(item["id"]) for item in clean}
+        if preferred_id is not None and preferred_id not in excluded and preferred_id in detailed:
+            pref_api = str(detailed[preferred_id]["hostapi"]).lower()
+            pref_name = str(detailed[preferred_id]["name"])
+            if "directsound" not in pref_api and "wdm-ks" not in pref_api:
+                ok, _rms = self.probe_device_signal(preferred_id)
+                if ok:
+                    self.input_device = preferred_id
+                    return preferred_id, pref_name
+            # Migrate clean equivalent by name (e.g. DirectSound -> WASAPI/MME)
+            pref_prefix = " ".join(pref_name.lower().split())[:24]
+            for item in clean:
+                cand_id = int(item["id"])
+                cand_name = str(item["name"])
+                if pref_prefix and " ".join(cand_name.lower().split()).startswith(pref_prefix):
+                    ok, _rms = self.probe_device_signal(cand_id)
+                    if ok:
+                        self.input_device = cand_id
+                        return cand_id, cand_name
+
+        def _rank(item: dict[str, object]) -> tuple[int, int]:
+            low = str(item["name"]).lower()
+            is_wasapi = 0 if "wasapi" in str(item["hostapi"]).lower() else 1
+            if "system virtual line" in low:
+                return (4, is_wasapi)
+            if "ai noise-cancelling" in low or "intelligo" in low or "array" in low:
+                return (0, is_wasapi)
+            if any(tag in low for tag in ("headset", "usb", "mic", "pod", "buds", "air", "jbl", "cmf", "hammer")):
+                return (1, is_wasapi)
+            if "c-media" in low:
+                return (3, is_wasapi)
+            return (2, is_wasapi)
+
+        for item in sorted(clean, key=_rank):
+            cand_id = int(item["id"])
+            ok, rms_val = self.probe_device_signal(cand_id)
+            if ok and (rms_val < 380.0 or cand_id in clean_ids):
+                # Prefer clean quiet mics; accept higher floor only if nothing cleaner works
+                if rms_val < 380.0:
+                    self.input_device = cand_id
+                    return cand_id, str(item["name"])
+
+        for item in sorted(clean, key=_rank):
+            cand_id = int(item["id"])
+            ok, _rms = self.probe_device_signal(cand_id)
+            if ok:
+                self.input_device = cand_id
+                return cand_id, str(item["name"])
+
+        return self.input_device, "Windows default microphone"
+
     def select_input_device(self, device_id: int | None) -> str:
         """Select an available microphone for subsequent /listen requests."""
         if device_id is None:
@@ -333,24 +646,27 @@ class VoiceManager:
         try:
             import sounddevice as audio
 
-            block_frames = self.sample_rate // 10
+            target, sr, ch = self.resolve_stream_config(self.input_device)
+            block_frames = max(256, sr // 10)
             blocks = max(2, int(round(sample_seconds * 10)))
             levels: list[float] = []
+            rate_state = None
             with audio.RawInputStream(
-                samplerate=self.sample_rate,
+                samplerate=sr,
                 blocksize=block_frames,
-                channels=1,
+                channels=ch,
                 dtype="int16",
-                device=self.input_device,
+                device=target,
             ) as stream:
                 for _ in range(blocks):
                     raw_bytes, _overflowed = stream.read(block_frames)
-                    levels.append(pcm_rms(bytes(raw_bytes)))
+                    pcm_16k, rate_state = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch, state=rate_state)
+                    levels.append(ac_rms(pcm_16k))
             levels.sort()
             median_rms = levels[len(levels) // 2] if levels else 0.0
-            threshold = max(350.0, min(median_rms * 1.42, 2400.0))
+            threshold = max(120.0, min(median_rms * 1.65, 2200.0))
         except Exception:
-            threshold = 420.0
+            threshold = 220.0
         self.calibrated_threshold = threshold
         return threshold
 
@@ -489,16 +805,19 @@ class VoiceManager:
             ) from error
         try:
             chunks = []
+            target, sr, ch = self.resolve_stream_config(self.input_device)
+            rate_state = None
             with audio.RawInputStream(
-                samplerate=self.sample_rate,
-                blocksize=self.sample_rate,
-                channels=1,
+                samplerate=sr,
+                blocksize=sr,
+                channels=ch,
                 dtype="int16",
-                device=self.input_device,
+                device=target,
             ) as stream:
                 for _ in range(self.duration):
-                    audio_bytes, _overflowed = stream.read(self.sample_rate)
-                    chunks.append(bytes(audio_bytes))
+                    audio_bytes, _overflowed = stream.read(sr)
+                    pcm_16k, rate_state = downsample_pcm_16k(bytes(audio_bytes), sr, channels=ch, state=rate_state)
+                    chunks.append(pcm_16k)
             return b"".join(chunks)
         except Exception as error:
             raise VoiceUnavailableError(f"Microphone capture failed: {error}") from error
@@ -518,23 +837,25 @@ class VoiceManager:
                 "`.\\.venv\\Scripts\\python.exe -m pip install -r requirements-voice.txt`."
             ) from error
 
-        block_frames = self.sample_rate // 4
+        target, sr, ch = self.resolve_stream_config(self.input_device)
+        block_frames = max(256, sr // 4)
         max_blocks = max(1, int(max_seconds * 4))
         silence_limit = max(2, int(round(silence_seconds * 4)))
         chunks: list[bytes] = []
         heard_speech = False
         silent_blocks = 0
+        rate_state = None
         try:
             with audio.RawInputStream(
-                samplerate=self.sample_rate,
+                samplerate=sr,
                 blocksize=block_frames,
-                channels=1,
+                channels=ch,
                 dtype="int16",
-                device=self.input_device,
+                device=target,
             ) as stream:
                 for _ in range(max_blocks):
                     raw_bytes, _overflowed = stream.read(block_frames)
-                    block = bytes(raw_bytes)
+                    block, rate_state = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch, state=rate_state)
                     chunks.append(block)
                     if pcm_rms(block) >= energy_threshold:
                         heard_speech = True
@@ -560,22 +881,25 @@ class VoiceManager:
         except ImportError:
             return False
 
-        block_frames = self.sample_rate // 10  # 100 ms blocks
+        target, sr, ch = self.resolve_stream_config(self.input_device)
+        block_frames = max(256, sr // 10)  # 100 ms blocks
         max_blocks = max(1, int(round(max_seconds * 10)))
         hits = 0
+        rate_state = None
         try:
             with audio.RawInputStream(
-                samplerate=self.sample_rate,
+                samplerate=sr,
                 blocksize=block_frames,
-                channels=1,
+                channels=ch,
                 dtype="int16",
-                device=self.input_device,
+                device=target,
             ) as stream:
                 for _ in range(max_blocks):
                     if stop_event is not None and stop_event.is_set():
                         return False
                     raw_bytes, _overflowed = stream.read(block_frames)
-                    if pcm_rms(bytes(raw_bytes)) >= threshold:
+                    pcm_16k, rate_state = downsample_pcm_16k(bytes(raw_bytes), sr, channels=ch, state=rate_state)
+                    if pcm_rms(pcm_16k) >= threshold:
                         hits += 1
                         if hits >= consecutive_blocks:
                             return True

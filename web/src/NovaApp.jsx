@@ -1138,6 +1138,15 @@ export default function NovaApp() {
     return () => clearInterval(timer);
   }, [connection, getBearerToken, presentationMode, refreshDesktopStatus, refreshHistory, refreshSessionInfo]);
 
+  useEffect(() => {
+    if (!settingsOpen || connection !== "Connected" || presentationMode) return undefined;
+    refreshMics();
+    const timer = setInterval(() => {
+      refreshMics();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [settingsOpen, connection, presentationMode, refreshMics]);
+
   function validateBackendUrl(rawUrl) {
     const url = rawUrl.trim().replace(/\/+$/, "");
     const parsed = new URL(url);
@@ -3450,8 +3459,30 @@ export default function NovaApp() {
                     ))}
                   </select>
                   <span style={{ fontSize: "0.74rem", color: "var(--text-soft)" }}>
-                    Level: {desktopStatus.live_mic_level ?? micsInfo.live_level ?? 0}%
+                    Level: {micsInfo.live_level ?? desktopStatus.live_mic_level ?? 0}%
                     {micsInfo.last_heard ? ` · "${micsInfo.last_heard}"` : ""}
+                  </span>
+                  <div
+                    aria-label="Live microphone meter"
+                    style={{
+                      flexBasis: "100%",
+                      height: "4px",
+                      borderRadius: "999px",
+                      background: "rgba(255,255,255,0.08)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.max(2, Math.min(100, micsInfo.live_level ?? desktopStatus.live_mic_level ?? 0))}%`,
+                        height: "100%",
+                        background: "linear-gradient(90deg, #38bdf8, #22d3ee)",
+                        transition: "width 180ms ease",
+                      }}
+                    />
+                  </div>
+                  <span style={{ fontSize: "0.72rem", color: "var(--text-soft)" }}>
+                    Say &ldquo;Hey NOVA&rdquo; or press <code>Alt+Shift+N</code> anytime to wake the floating Orb even when Studio is closed.
                   </span>
                 </div>
               )}

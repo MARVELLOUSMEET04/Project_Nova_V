@@ -421,6 +421,57 @@ class VoiceManagerTests(unittest.TestCase):
         finally:
             fastapi_app.set_desktop_hooks(prev_hooks)
 
+    def test_audio_resampling_dc_removal_boost_and_clean_mic_selection(self):
+        import struct
+        from unittest.mock import patch
+        from app.speech.voice_manager import (
+            VoiceManager,
+            ac_rms,
+            boost_speech_pcm,
+            downsample_pcm_16k,
+            pcm_has_signal,
+        )
+
+        # Dead zero buffer vs live signal
+        silent_pcm = b"\x00\x00" * 1600
+        self.assertFalse(pcm_has_signal(silent_pcm))
+        # DC offset + small sine-like wave should strip DC and boost safely without clipping
+        samples = [int(400 + (80 if (i % 4 < 2) else -80)) for i in range(1600)]
+        biased_pcm = struct.pack(f"<{len(samples)}h", *samples)
+        self.assertTrue(pcm_has_signal(biased_pcm))
+        self.assertAlmostEqual(ac_rms(biased_pcm), 80.0, delta=2.0)
+        boosted = boost_speech_pcm(biased_pcm)
+        self.assertGreater(ac_rms(boosted), ac_rms(biased_pcm) * 2.0)
+
+        # 48 kHz stereo -> 16 kHz mono (~1/6 byte size: 1/2 channels * 1/3 rate)
+        stereo_48k = struct.pack("<" + "1200h", *([200, -100] * 600))
+        mono_16k, _ = downsample_pcm_16k(stereo_48k, 48_000, channels=2)
+        self.assertEqual(len(mono_16k), 400)  # 600 stereo frames / 3 = 200 mono samples = 400 bytes
+
+        fake_detailed = [
+            {"id": 0, "name": "Microsoft Sound Mapper - Input", "hostapi": "MME", "channels": 2, "default_samplerate": 44100},
+            {"id": 1, "name": "Microphone (C-Media(R) Audio)", "hostapi": "MME", "channels": 2, "default_samplerate": 44100},
+            {"id": 2, "name": "AI Noise-cancelling Input (ASUS", "hostapi": "MME", "channels": 2, "default_samplerate": 44100},
+            {"id": 8, "name": "AI Noise-cancelling Input (ASUS Utility)", "hostapi": "Windows DirectSound", "channels": 2, "default_samplerate": 44100},
+            {"id": 15, "name": "AI Noise-cancelling Input (ASUS Utility)", "hostapi": "Windows WASAPI", "channels": 2, "default_samplerate": 48000},
+            {"id": 40, "name": "Headset (Hammer Bash Max)", "hostapi": "Windows WDM-KS", "channels": 1, "default_samplerate": 16000},
+        ]
+        with patch.object(VoiceManager, "list_input_devices_detailed", return_value=fake_detailed):
+            clean = VoiceManager.list_clean_input_devices()
+            self.assertEqual([d["id"] for d in clean], [1, 15])
+            self.assertEqual(clean[1]["name"], "AI Noise-cancelling Input (ASUS Utility)")
+
+            vm = VoiceManager(input_device=8)
+            with patch.object(
+                vm,
+                "probe_device_signal",
+                side_effect=lambda dev_id, **_: (True, 55.0) if dev_id == 15 else (True, 600.0),
+            ):
+                chosen_id, chosen_name = vm.pick_best_working_device(8)
+                self.assertEqual(chosen_id, 15)
+                self.assertIn("ASUS", chosen_name)
+                self.assertEqual(vm.input_device, 15)
+
 
 if __name__ == "__main__":
     unittest.main()
