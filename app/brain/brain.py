@@ -347,11 +347,11 @@ class Brain:
             "google calendar": "https://calendar.google.com",
             "google drive": "https://drive.google.com",
             "chatgpt": "https://chatgpt.com",
-            "whatsapp": "https://web.whatsapp.com",
+            "whatsapp web": "https://web.whatsapp.com",
         }
         site_match = re.fullmatch(
             r"(?:open|launch|start|visit|go to)\s+(?:the\s+|my\s+)?"
-            r"(youtube|gmail|google calendar|google drive|google|github|chatgpt|whatsapp)",
+            r"(youtube|gmail|google calendar|google drive|google|github|chatgpt|whatsapp web)",
             normalized,
             re.IGNORECASE,
         )
@@ -380,6 +380,24 @@ class Brain:
         ):
             return "open_project_in_vscode", "project"
 
+        folder_match = re.fullmatch(
+            r"(?:open|launch|show)\s+(?:(?:the|my)\s+)?"
+            r"(desktop|downloads|documents|pictures|music|videos|home|user|[a-z]\s+drive)"
+            r"(?:\s+(?:folder|directory))?",
+            normalized,
+            re.IGNORECASE,
+        )
+        if folder_match:
+            return "open_folder", " ".join(folder_match.group(1).lower().split())
+
+        open_dir_match = re.fullmatch(
+            r"(?:open|show)\s+(?:folder|directory)?\s*([A-Za-z]:[\\/][^\r\n<>|?*\x00]*)",
+            normalized.strip('"'),
+            re.IGNORECASE,
+        )
+        if open_dir_match and os.path.isdir(open_dir_match.group(1).strip()):
+            return "open_folder", open_dir_match.group(1).strip()
+
         match = re.fullmatch(
             r"(?:open|launch|start|run)\s+(?:(?:the|my|a|an)\s+)?"
             r"(browser|web browser|internet browser|chrome|google chrome|edge|microsoft edge|firefox|brave|"
@@ -390,28 +408,38 @@ class Brain:
             normalized,
             re.IGNORECASE,
         )
-        if not match:
-            return None
+        if match:
+            target = " ".join(match.group(1).lower().split())
+            if target in {"project", "project folder", "nova project"}:
+                return "open_folder", "project"
+            aliases = {
+                "web browser": "browser",
+                "internet browser": "browser",
+                "google chrome": "chrome",
+                "microsoft edge": "edge",
+                "calc": "calculator",
+                "explorer": "file explorer",
+                "vs code": "vscode",
+                "vscode": "vscode",
+                "visual studio code": "vscode",
+                "windows terminal": "terminal",
+                "ms paint": "paint",
+                "mspaint": "paint",
+                "windows settings": "settings",
+            }
+            return "open_app", aliases.get(target, target)
 
-        target = " ".join(match.group(1).lower().split())
-        if target in {"project", "project folder", "nova project"}:
-            return "open_folder", "project"
-        aliases = {
-            "web browser": "browser",
-            "internet browser": "browser",
-            "google chrome": "chrome",
-            "microsoft edge": "edge",
-            "calc": "calculator",
-            "explorer": "file explorer",
-            "vs code": "vscode",
-            "vscode": "vscode",
-            "visual studio code": "vscode",
-            "windows terminal": "terminal",
-            "ms paint": "paint",
-            "mspaint": "paint",
-            "windows settings": "settings",
-        }
-        return "open_app", aliases.get(target, target)
+        explicit_app_match = re.fullmatch(
+            r"(?:launch\s+(?:the\s+|my\s+)?|open\s+(?:the\s+|my\s+)?(?:app|application|program)\s+)"
+            r"([A-Za-z0-9 ._+&-]{2,48})",
+            normalized,
+            re.IGNORECASE,
+        )
+        if explicit_app_match and Brain._get_project_action(normalized) is None:
+            raw_app = explicit_app_match.group(1).strip()
+            if PcController._is_safe_app_query(raw_app):
+                return "open_app", raw_app
+        return None
 
     @staticmethod
     def _normalize_spoken_file_phrase(message: str) -> str:
@@ -1168,6 +1196,30 @@ class Brain:
             target = focus_match.group(1).strip().rstrip(" .?!")
             if target.lower() not in {"local", "ollama", "cloud", "gemini", "dark", "light", "dark mode", "light mode"}:
                 return "focus_window", target
+
+        close_cleaned = re.sub(
+            r"^(?:(?:can|could|would|will)\s+you\s+|please\s+|help\s+me\s+)+",
+            "",
+            normalized,
+            flags=re.IGNORECASE,
+        ).strip()
+        close_cleaned = re.sub(
+            r"\s+(?:please|for\s+me|right\s+now|now)$",
+            "",
+            close_cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if close_cleaned in {"close window", "close this window", "close current window", "close active window"}:
+            return "close_window", None
+        close_match = re.fullmatch(
+            r"(?:close|quit|exit|kill|shut down|terminate)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|program|window))?",
+            close_cleaned,
+            re.IGNORECASE,
+        )
+        if close_match and " and " not in close_cleaned:
+            target = close_match.group(1).strip().rstrip(" .?!")
+            if target.lower() not in {"it", "this", "that", "chat", "nova", "orb", "up", "pc", "computer", "laptop"}:
+                return "close_app", target
         return None
 
     def _handle_vision_command(self, message: str) -> str | None:
@@ -2005,17 +2057,23 @@ class Brain:
                 return reply
 
         bare_open = self._get_bare_open_query(message)
-        if (
-            bare_open is not None
-            and not getattr(self, "_sessions_disabled", False)
-            and hasattr(self.skill_manager.get_skill("file_search"), "_find_matches")
-        ):
-            action = "open" if self._has_local_device_hint(message) else "open_if_found"
-            try:
-                reply = self.skill_manager.execute_skill("file_search", bare_open, action)
-            except ValueError as error:
-                reply = str(error)
-            if isinstance(reply, str) and reply.strip():
+        if bare_open is not None and not getattr(self, "_sessions_disabled", False):
+            if hasattr(self.skill_manager.get_skill("file_search"), "_find_matches"):
+                action = "open" if self._has_local_device_hint(message) else "open_if_found"
+                try:
+                    reply = self.skill_manager.execute_skill("file_search", bare_open, action)
+                except ValueError as error:
+                    reply = str(error)
+                if isinstance(reply, str) and reply.strip():
+                    self._record_turn(user_message, reply)
+                    return reply
+            comp_skill = self.skill_manager.get_skill("computer")
+            comp_ctrl = getattr(comp_skill, "controller", None)
+            if comp_ctrl is not None and hasattr(comp_ctrl, "can_launch_app") and comp_ctrl.can_launch_app(bare_open):
+                try:
+                    reply = self.skill_manager.execute_skill("computer", "open_app", bare_open)
+                except (OSError, RuntimeError, ValueError) as error:
+                    reply = f"I couldn't open '{bare_open}': {error}"
                 self._record_turn(user_message, reply)
                 return reply
 

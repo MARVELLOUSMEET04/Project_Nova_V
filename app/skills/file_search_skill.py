@@ -133,16 +133,22 @@ class FileSearchSkill:
     """Search filenames/paths in approved folders and safely open or read local files."""
 
     max_results = 12
-    max_directories = 3_000
-    max_files = 60_000
+    max_directories = 8_000
+    max_files = 120_000
     video_extensions = {
         ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".m4v",
         ".flv", ".mpeg", ".mpg", ".3gp", ".ts",
     }
     openable_extensions = {
-        ".csv", ".gif", ".jpeg", ".jpg", ".md", ".pdf", ".png", ".pptx", ".rtf",
-        ".txt", ".webp", ".docx", ".xlsx", ".py", ".js", ".jsx", ".ts",
-        ".tsx", ".html", ".css", ".json", ".yaml", ".yml",
+        ".csv", ".gif", ".jpeg", ".jpg", ".md", ".pdf", ".png", ".pptx", ".ppt", ".rtf",
+        ".txt", ".webp", ".svg", ".bmp", ".ico", ".tif", ".tiff",
+        ".docx", ".doc", ".xlsx", ".xls", ".odt", ".ods", ".odp", ".epub",
+        ".py", ".pyw", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+        ".html", ".css", ".scss", ".json", ".yaml", ".yml", ".toml", ".xml", ".sql",
+        ".log", ".ini", ".cfg", ".conf", ".rst", ".sh", ".java", ".c", ".cpp",
+        ".h", ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".vue", ".svelte", ".ipynb",
+        ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a",
+        ".zip", ".7z", ".rar", ".tar", ".gz",
         ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".m4v",
         ".flv", ".mpeg", ".mpg", ".3gp", ".ts",
     }
@@ -169,17 +175,24 @@ class FileSearchSkill:
     max_read_characters = 12_000
     excluded_directories = {
         "$recycle.bin",
+        "$windows.~bt",
         "appdata",
         "app_browser_profile",
         "cache",
         "cacheclip",
+        "msocache",
         "node_modules",
+        "perflogs",
+        "program files",
+        "program files (x86)",
         "programdata",
+        "recovery",
         "system volume information",
         "temp",
         "tmp",
         "venv",
         "webview2_profile",
+        "windows",
         ".git",
         ".venv",
         "__pycache__",
@@ -187,21 +200,40 @@ class FileSearchSkill:
         "build",
     }
 
+    @staticmethod
+    def _detect_drive_roots() -> list[Path]:
+        if os.name != "nt":
+            return []
+        import string
+
+        drives: list[Path] = []
+        # Prioritize non-C data partitions first (D:\, E:\, ...), then C:\
+        for letter in [ch for ch in string.ascii_uppercase if ch != "C"] + ["C"]:
+            root = Path(f"{letter}:\\")
+            if root.is_dir():
+                drives.append(root)
+        return drives
+
     def __init__(self, search_roots: list[str | Path] | None = None):
         if search_roots is None:
             project_root = get_app_root()
             home = Path.home()
             search_roots = [
-                home / "Videos",
-                home / "Downloads",
                 home / "Desktop",
+                home / "Downloads",
                 home / "Documents",
-                home / "OneDrive" / "Videos",
-                home / "OneDrive" / "Downloads",
+                home / "Pictures",
+                home / "Music",
+                home / "Videos",
                 home / "OneDrive" / "Desktop",
+                home / "OneDrive" / "Downloads",
                 home / "OneDrive" / "Documents",
+                home / "OneDrive" / "Pictures",
+                home / "OneDrive" / "Videos",
                 project_root,
                 home / "Projects",
+                home,
+                *self._detect_drive_roots(),
             ]
         self.search_roots = self._existing_roots(search_roots)
         self._last_matches: list[Path] = []
@@ -340,6 +372,7 @@ class FileSearchSkill:
                         filename.startswith(".")
                         or filename.startswith("~$")
                         or file_lower.endswith((".bak", ".tmp"))
+                        or (file_lower.endswith(".lnk") and (only_openable or only_readable))
                     ):
                         continue
                     candidate = current_path / filename

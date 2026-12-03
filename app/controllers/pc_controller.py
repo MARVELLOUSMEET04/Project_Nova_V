@@ -1,6 +1,8 @@
+import json
 import os
 import re
 import shutil
+import string
 import subprocess
 from urllib.error import URLError
 from urllib.parse import quote_plus, urlsplit, urlunsplit
@@ -9,6 +11,7 @@ import webbrowser
 from pathlib import Path
 
 from app.utils.paths import get_app_root
+from app.utils.windows_app import silent_subprocess_kwargs
 
 
 class PcController:
@@ -57,44 +60,213 @@ class PcController:
             "brave": None,
             "terminal": None,
         }
-        self.allowed_folders = {"project": self.project_root}
+        home = Path.home()
+        self.allowed_folders: dict[str, Path] = {"project": self.project_root}
+        folder_candidates = {
+            "home": home,
+            "user": home,
+            "desktop": home / "Desktop",
+            "downloads": home / "Downloads",
+            "documents": home / "Documents",
+            "pictures": home / "Pictures",
+            "music": home / "Music",
+            "videos": home / "Videos",
+        }
+        for key, path_obj in folder_candidates.items():
+            if path_obj.is_dir():
+                self.allowed_folders[key] = path_obj
+        for drive in self._detect_local_drives():
+            letter = drive.rstrip(":\\/").lower()
+            drive_path = Path(drive)
+            self.allowed_folders[letter] = drive_path
+            self.allowed_folders[f"{letter} drive"] = drive_path
+            self.allowed_folders[f"{letter}:"] = drive_path
+        self._start_apps_cache: dict[str, str] | None = None
+
+    @staticmethod
+    def _detect_local_drives() -> list[str]:
+        if os.name != "nt":
+            return []
+        drives: list[str] = []
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            if os.path.isdir(root):
+                drives.append(root)
+        return drives
+
+    @staticmethod
+    def _is_safe_app_query(name: str) -> bool:
+        cleaned = " ".join(str(name or "").strip().split())
+        if not cleaned or len(cleaned) < 2 or len(cleaned) > 64:
+            return False
+        # Block shell flags/switches or command-injection characters (e.g. "powershell -Command ...")
+        if re.search(r"(?:^|\s)[-–/]|[\r\n\x00;|&><$`\"'()]", cleaned):
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9 ._+&:]+", cleaned))
+
+    @staticmethod
+    def _find_start_menu_shortcut(alias: str) -> Path | None:
+        if os.name != "nt":
+            return None
+        roots = [
+            Path(os.getenv("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.getenv("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path.home() / "Desktop",
+        ]
+        target = " ".join(alias.lower().split())
+        compact = re.sub(r"[^a-z0-9]+", "", target)
+        tokens = [t for t in re.split(r"\s+", target) if t]
+        exact_match: Path | None = None
+        token_match: Path | None = None
+        for root in roots:
+            try:
+                if not str(root) or not root.is_dir():
+                    continue
+                for item in root.rglob("*.lnk"):
+                    stem = " ".join(item.stem.lower().split())
+                    if "uninstall" in stem:
+                        continue
+                    stem_compact = re.sub(r"[^a-z0-9]+", "", stem)
+                    if stem == target or (compact and stem_compact == compact):
+                        exact_match = item
+                        break
+                    if token_match is None and tokens and all(tok in stem for tok in tokens):
+                        token_match = item
+                if exact_match is not None:
+                    break
+            except OSError:
+                continue
+        return exact_match or token_match
+
+    def _get_start_apps(self) -> dict[str, str]:
+        if self._start_apps_cache is not None:
+            return self._start_apps_cache
+        if os.name != "nt":
+            self._start_apps_cache = {}
+            return self._start_apps_cache
+        mapping: dict[str, str] = {}
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=6,
+                check=False,
+                **silent_subprocess_kwargs(),
+            )
+            raw = (completed.stdout or "").strip()
+            if raw:
+                parsed = json.loads(raw)
+                rows = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                for row in rows:
+                    if isinstance(row, dict) and row.get("Name") and row.get("AppID"):
+                        mapping[" ".join(str(row["Name"]).lower().split())] = str(row["AppID"])
+        except Exception:
+            pass
+        self._start_apps_cache = mapping
+        return mapping
+
+    def _find_start_app_id(self, alias: str) -> tuple[str, str] | None:
+        apps = self._get_start_apps()
+        if not apps:
+            return None
+        target = " ".join(alias.lower().split())
+        compact = re.sub(r"[^a-z0-9]+", "", target)
+        tokens = [t for t in re.split(r"\s+", target) if t]
+        if target in apps:
+            return target, apps[target]
+        partial: tuple[str, str] | None = None
+        for app_name, app_id in apps.items():
+            if "uninstall" in app_name:
+                continue
+            if compact and re.sub(r"[^a-z0-9]+", "", app_name) == compact:
+                return app_name, app_id
+            if partial is None and tokens and all(tok in app_name for tok in tokens):
+                partial = (app_name, app_id)
+        return partial
+
+    def can_launch_app(self, name: str) -> bool:
+        """Return True if target is either a static allowlisted app or a safe Windows app name."""
+        if not self._is_safe_app_query(name):
+            return False
+        alias = self._normalize(name)
+        if alias in self.allowed_apps:
+            return True
+        if self._find_start_menu_shortcut(alias) is not None:
+            return True
+        if self._find_start_app_id(alias) is not None:
+            return True
+        exe_candidate = shutil.which(alias) or shutil.which(f"{alias}.exe")
+        return bool(exe_candidate)
 
     def open_app(self, name: str) -> str:
-        """Launch one application by its approved alias, without a shell."""
-        alias = self._normalize(name)
-        if alias not in self.allowed_apps:
+        """Launch any allowlisted or installed Windows application safely without a shell."""
+        if not self._is_safe_app_query(name):
             raise ValueError(f"'{name}' is not an approved app.")
-        command = self.allowed_apps.get(alias)
-        if command is None:
-            if alias == "vscode":
-                command = [str(self._find_vscode())]
-            elif alias == "terminal":
-                wt_exe = shutil.which("wt.exe")
-                command = [wt_exe] if wt_exe else ["cmd.exe"]
-            elif alias in {"browser", "chrome", "edge", "firefox", "brave"}:
-                browser_exe = self._find_browser(None if alias == "browser" else alias)
-                if browser_exe is not None:
-                    subprocess.Popen([str(browser_exe)], shell=False)
-                    label = "browser" if alias == "browser" else browser_exe.stem
-                    return f"Opened {label}."
-                if alias == "browser" and webbrowser.open("https://www.google.com", new=2):
-                    return "Opened your default browser."
-                raise FileNotFoundError(f"Could not find {alias} installed on this PC.")
-            else:
-                raise ValueError(f"'{name}' is not an approved app.")
+        alias = self._normalize(name)
+        if alias in self.allowed_apps:
+            command = self.allowed_apps.get(alias)
+            if command is None:
+                if alias == "vscode":
+                    command = [str(self._find_vscode())]
+                elif alias == "terminal":
+                    wt_exe = shutil.which("wt.exe")
+                    command = [wt_exe] if wt_exe else ["cmd.exe"]
+                elif alias in {"browser", "chrome", "edge", "firefox", "brave"}:
+                    browser_exe = self._find_browser(None if alias == "browser" else alias)
+                    if browser_exe is not None:
+                        subprocess.Popen([str(browser_exe)], shell=False)
+                        label = "browser" if alias == "browser" else browser_exe.stem
+                        return f"Opened {label}."
+                    if alias == "browser" and webbrowser.open("https://www.google.com", new=2):
+                        return "Opened your default browser."
+                    raise FileNotFoundError(f"Could not find {alias} installed on this PC.")
+                else:
+                    raise ValueError(f"'{name}' is not an approved app.")
 
-        subprocess.Popen(command, shell=False)
-        return f"Opened {alias}."
+            subprocess.Popen(command, shell=False)
+            return f"Opened {alias}."
+
+        shortcut = self._find_start_menu_shortcut(alias)
+        if shortcut is not None:
+            os.startfile(str(shortcut))
+            return f"Opened {shortcut.stem}."
+
+        app_match = self._find_start_app_id(alias)
+        if app_match is not None:
+            matched_name, app_id = app_match
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], shell=False)
+            return f"Opened {matched_name}."
+
+        exe_candidate = shutil.which(alias) or shutil.which(f"{alias}.exe")
+        if exe_candidate:
+            subprocess.Popen([str(exe_candidate)], shell=False)
+            return f"Opened {alias}."
+
+        raise ValueError(f"'{name}' is not an approved app.")
 
     def open_folder(self, name: str) -> str:
-        """Open one approved folder in Windows File Explorer."""
+        """Open an approved folder, drive root, or local directory in Windows File Explorer."""
         alias = self._normalize(name)
         folder = self.allowed_folders.get(alias)
         if folder is None:
-            raise ValueError(f"'{name}' is not an approved folder.")
+            raw_path = Path(str(name).strip().strip('"')).expanduser()
+            if raw_path.is_dir():
+                folder = raw_path.resolve()
+                label = str(folder)
+            else:
+                raise ValueError(f"'{name}' is not an approved folder.")
+        else:
+            label = f"the {alias} folder"
 
         subprocess.Popen(["explorer.exe", str(folder)], shell=False)
-        return f"Opened the {alias} folder."
+        return f"Opened {label}."
 
     def open_project_in_vscode(self) -> str:
         """Open this fixed workspace folder in VS Code, if installed."""

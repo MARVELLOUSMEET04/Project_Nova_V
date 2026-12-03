@@ -77,6 +77,8 @@ class FileEditorSkill:
                 home / "Documents",
                 home / "Desktop",
                 home / "Downloads",
+                home,
+                *[d for d in FileSearchSkill._detect_drive_roots() if str(d).upper() != "C:\\"],
             ]
         self.allowed_roots = FileSearchSkill._existing_roots(allowed_roots)
         self.pending: PendingFileOperation | None = None

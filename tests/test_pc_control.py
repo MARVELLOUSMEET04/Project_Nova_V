@@ -169,6 +169,64 @@ class PcControllerTests(unittest.TestCase):
         self.assertEqual(settings_reply, "Opened settings.")
         chat.assert_not_called()
 
+    @patch("app.brain.brain.chat")
+    @patch("app.controllers.pc_controller.os.startfile", create=True)
+    @patch("app.controllers.pc_controller.subprocess.Popen")
+    def test_universal_app_open_and_close_folders_and_drives(self, popen, startfile, chat):
+        from app.skills.file_search_skill import FileSearchSkill
+        from app.skills.skill_manager import SkillManager
+        from app.skills.system_control_skill import SystemControlSkill
+
+        closed_apps = []
+        closed_windows = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lnk = root / "Spotify.lnk"
+            lnk.touch()
+
+            controller = PcController(project_root=root, workspace_roots=[root])
+            sys_ctrl = SystemControlSkill(
+                app_closer=lambda target: (closed_apps.append(target) or f"Closed {target}."),
+                window_closer=lambda: (closed_windows.append(True) or "Closed active window."),
+            )
+            skills = SkillManager()
+            skills.register_skill("system_control", sys_ctrl)
+            skills.register_skill("file_search", FileSearchSkill(search_roots=[root]))
+            brain = Brain(skill_manager=skills, pc_controller=controller, fallback_provider="none")
+
+            with patch.object(PcController, "_find_start_menu_shortcut", return_value=lnk):
+                r_app = brain.think("open Spotify")
+                self.assertEqual(r_app, "Opened Spotify.")
+                startfile.assert_called_with(str(lnk))
+
+            with (
+                patch.object(PcController, "_find_start_menu_shortcut", return_value=None),
+                patch.object(PcController, "_find_start_app_id", return_value=("whatsapp", "5319275A.WhatsAppDesktop!App")),
+            ):
+                r_uwp = brain.think("launch WhatsApp")
+                self.assertEqual(r_uwp, "Opened whatsapp.")
+                popen.assert_called_with(["explorer.exe", r"shell:AppsFolder\5319275A.WhatsAppDesktop!App"], shell=False)
+
+            controller.allowed_folders["downloads"] = root
+            self.assertEqual(brain.think("open downloads"), "Opened the downloads folder.")
+            self.assertEqual(brain.think("close Chrome please"), "Closed chrome.")
+            self.assertEqual(brain.think("quit spotify"), "Closed spotify.")
+            self.assertEqual(brain.think("close active window"), "Closed active window.")
+            self.assertEqual(closed_apps, ["chrome", "spotify"])
+            self.assertEqual(len(closed_windows), 1)
+            chat.assert_not_called()
+
+            # Verify safety still blocks CLI flag injection on open_app
+            with self.assertRaises(ValueError):
+                controller.open_app("spotify --remote-debugging-port=9222")
+
+            # Verify default FileSearchSkill exposes wider media/code types & Pictures/Music/drives
+            default_fs = FileSearchSkill()
+            self.assertIn(".mp3", default_fs.openable_extensions)
+            self.assertIn(".zip", default_fs.openable_extensions)
+            self.assertNotIn(".exe", default_fs.openable_extensions)
+
 
 if __name__ == "__main__":
     unittest.main()

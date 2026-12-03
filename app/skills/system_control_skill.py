@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 from typing import Callable
 
 from app.utils.windows_app import silent_subprocess_kwargs
@@ -23,6 +26,61 @@ VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
 KEYEVENTF_KEYUP = 0x0002
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+_PROTECTED_PROCESS_EXES = frozenset({
+    "system",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "dwm.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+})
+
+_CLOSE_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "browser": ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"),
+    "web browser": ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"),
+    "chrome": ("chrome.exe",),
+    "google chrome": ("chrome.exe",),
+    "edge": ("msedge.exe",),
+    "microsoft edge": ("msedge.exe",),
+    "firefox": ("firefox.exe",),
+    "brave": ("brave.exe",),
+    "vscode": ("code.exe",),
+    "vs code": ("code.exe",),
+    "visual studio code": ("code.exe",),
+    "calculator": ("calculatorapp.exe", "calc.exe", "applicationframehost.exe"),
+    "calc": ("calculatorapp.exe", "calc.exe", "applicationframehost.exe"),
+    "notepad": ("notepad.exe",),
+    "paint": ("mspaint.exe",),
+    "ms paint": ("mspaint.exe",),
+    "task manager": ("taskmgr.exe",),
+    "terminal": ("windowsterminal.exe", "wt.exe", "cmd.exe"),
+    "command prompt": ("cmd.exe",),
+    "cmd": ("cmd.exe",),
+    "powershell": ("powershell.exe", "pwsh.exe"),
+    "spotify": ("spotify.exe",),
+    "discord": ("discord.exe",),
+    "whatsapp": ("whatsapp.exe",),
+    "telegram": ("telegram.exe",),
+    "vlc": ("vlc.exe",),
+    "word": ("winword.exe",),
+    "excel": ("excel.exe",),
+    "powerpoint": ("powerpnt.exe",),
+    "zoom": ("zoom.exe",),
+    "steam": ("steam.exe",),
+    "obs": ("obs64.exe", "obs32.exe"),
+    "camera": ("windowscamera.exe",),
+    "clock": ("time.exe",),
+    "settings": ("systemsettings.exe",),
+}
 
 WINDOWS_SETTINGS_URIS = {
     "wifi": "ms-settings:network-wifi",
@@ -176,8 +234,120 @@ def _default_open_settings(page: str) -> str:
     return f"Opened Windows {key.capitalize()} settings."
 
 
+def _get_hwnd_process_name(hwnd: int) -> tuple[int, str]:
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return 0, ""
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return int(pid.value), ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return int(pid.value), Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return int(pid.value), ""
+
+
+def _default_close_window() -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("Closing windows is only supported on Windows.")
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return "There is no active window to close."
+    length = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(max(1, min(length + 1, 256)))
+    if length > 0:
+        user32.GetWindowTextW(hwnd, buf, len(buf))
+    title = " ".join(buf.value.split()).strip()
+    _pid, exe_name = _get_hwnd_process_name(hwnd)
+    if exe_name == "explorer.exe" and title.lower() in {"", "program manager"}:
+        return "Won't close the Windows desktop shell."
+    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    return f"Closed window '{title or exe_name or 'active window'}'."
+
+
+def _default_close_app(target: str) -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("Closing applications is only supported on Windows.")
+    cleaned = " ".join(str(target or "").strip().split())
+    if not cleaned:
+        raise ValueError("Specify which app or window to close.")
+    needle = cleaned.lower()
+    compact_needle = re.sub(r"[^a-z0-9]+", "", needle)
+    alias_exes = _CLOSE_APP_ALIASES.get(needle, ())
+
+    user32 = ctypes.windll.user32
+    matched_windows: list[tuple[int, str, str]] = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    own_pid = os.getpid()
+
+    def _visit(hwnd, _lparam) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(max(1, min(length + 1, 256)))
+        if length > 0:
+            user32.GetWindowTextW(hwnd, buf, len(buf))
+        title = " ".join(buf.value.split()).strip()
+        if not title:
+            return True
+        pid, exe_name = _get_hwnd_process_name(hwnd)
+        if pid == own_pid and "nova" not in needle:
+            return True
+        if exe_name == "explorer.exe" and title.lower() in {"program manager", ""}:
+            return True
+        title_low = title.lower()
+        exe_stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+        is_match = (
+            (exe_name in alias_exes)
+            or (needle in title_low)
+            or (compact_needle and compact_needle in re.sub(r"[^a-z0-9]+", "", exe_stem))
+        )
+        if is_match:
+            matched_windows.append((hwnd, title, exe_name))
+        return True
+
+    user32.EnumWindows(enum_proc(_visit), 0)
+    if matched_windows:
+        for hwnd, _title, _exe in matched_windows:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        time.sleep(0.25)
+        return f"Closed {cleaned} ({len(matched_windows)} window(s))."
+
+    # Fallback: kill matching user-space app process if headless/tray-only (never touch OS shell)
+    candidates: list[str] = list(alias_exes)
+    if not candidates and re.fullmatch(r"[a-z0-9._-]+", compact_needle):
+        candidates.append(f"{compact_needle}.exe")
+
+    terminated: list[str] = []
+    for exe in candidates:
+        exe_low = exe.lower()
+        if exe_low in _PROTECTED_PROCESS_EXES or (exe_low == "nova.exe" and "nova" not in needle):
+            continue
+        res = subprocess.run(
+            ["taskkill", "/IM", exe_low, "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **silent_subprocess_kwargs(),
+        )
+        if res.returncode == 0:
+            terminated.append(exe_low)
+    if terminated:
+        return f"Closed {cleaned}."
+    return f"No open window or running app matched '{cleaned}'."
+
+
 class SystemControlSkill:
-    """Control local volume, brightness, windows, media playback, settings, lock screen, and screenshots."""
+    """Control local volume, brightness, windows, apps, media playback, settings, lock screen, and screenshots."""
 
     def __init__(
         self,
@@ -190,6 +360,8 @@ class SystemControlSkill:
         minimizer: Callable[[], None] | None = None,
         window_focuser: Callable[[str], str] | None = None,
         settings_opener: Callable[[str], str] | None = None,
+        app_closer: Callable[[str], str] | None = None,
+        window_closer: Callable[[], str] | None = None,
     ):
         self._send_vk = key_sender or _default_send_vk
         self._lock = locker or _default_lock_workstation
@@ -204,6 +376,8 @@ class SystemControlSkill:
         self._minimize_all = minimizer or _default_minimize_all
         self._focus_window = window_focuser or _default_focus_window
         self._open_settings = settings_opener or _default_open_settings
+        self._close_app = app_closer or _default_close_app
+        self._close_window = window_closer or _default_close_window
 
     def execute(self, action: str, value=None) -> str:
         if action == "volume_up":
@@ -276,6 +450,15 @@ class SystemControlSkill:
             if not target:
                 raise ValueError("Specify which open window title to focus.")
             return self._focus_window(target)
+
+        if action == "close_app":
+            target = str(value or "").strip()
+            if not target:
+                raise ValueError("Specify which app or window to close.")
+            return self._close_app(target)
+
+        if action == "close_window":
+            return self._close_window()
 
         if action == "open_settings":
             page = str(value or "windows").strip().lower()
