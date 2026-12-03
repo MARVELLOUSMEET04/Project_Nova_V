@@ -133,6 +133,12 @@ def split_speakable_sentences(buffer: str, *, flush: bool = False) -> tuple[list
     return sentences, remaining
 
 
+def _phrase_to_regex(phrase: str) -> str:
+    """Build a regex for a wake phrase tolerant of Whisper punctuation between words."""
+    tokens = [re.escape(tok) for tok in phrase.split()]
+    return r"[\s,.:;!?]+".join(tokens)
+
+
 def extract_wake_command(
     transcript: str,
     wake_words: tuple[str, ...] = DEFAULT_WAKE_WORDS,
@@ -143,19 +149,17 @@ def extract_wake_command(
     if not isinstance(transcript, str):
         return None
     stripped_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
-    cleaned = " ".join(stripped_unk.strip().split())
+    cleaned = " ".join(stripped_unk.strip().split()).strip(" ,.:;!?")
     if not cleaned:
         return None
-    lowered = cleaned.lower()
     candidates = tuple(wake_words) + (WAKE_PHONETIC_ALIASES if include_aliases else ())
     for phrase in sorted(candidates, key=len, reverse=True):
-        pattern = rf"^(?:{re.escape(phrase)})(?:[\s,.:;!?]+(.*))?$"
-        match = re.fullmatch(pattern, lowered, re.IGNORECASE)
+        pattern = rf"^(?:{_phrase_to_regex(phrase)})(?:[\s,.:;!?]+(.*))?$"
+        match = re.fullmatch(pattern, cleaned, re.IGNORECASE)
         if match:
             if match.group(1) is None:
                 return ""
-            offset = len(cleaned) - len(match.group(1))
-            return cleaned[offset:].strip(" ,.:;!?")
+            return match.group(1).strip(" ,.:;!?")
     return None
 
 
@@ -164,12 +168,12 @@ def find_wake_in_stream(transcript: str, *, allow_bare_nova: bool = True) -> str
     if not isinstance(transcript, str):
         return None
     stripped_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
-    cleaned = " ".join(stripped_unk.strip().split())
+    cleaned = " ".join(stripped_unk.strip().split()).strip(" ,.:;!?")
     if not cleaned or is_sleep_command(cleaned):
         return None
     direct = extract_wake_command(cleaned, include_aliases=True)
     if direct is not None:
-        if not allow_bare_nova and direct == "" and cleaned.lower() in {"nova", "a nova"}:
+        if not allow_bare_nova and direct == "" and re.fullmatch(r"(?:a[\s,.:;!?]+)?nova", cleaned, re.IGNORECASE):
             return None
         if is_sleep_command(direct):
             return None
@@ -185,7 +189,8 @@ def find_wake_in_stream(transcript: str, *, allow_bare_nova: bool = True) -> str
         "okay noah",
         "hey know",
     )
-    pattern = r"\b(?:" + "|".join(re.escape(p) for p in multi_phrases) + r")(?:[\s,.:;!?]+(.*))?$"
+    phrase_alternation = "|".join(_phrase_to_regex(p) for p in multi_phrases)
+    pattern = rf"\b(?:{phrase_alternation})(?:[\s,.:;!?]+(.*))?$"
     match = re.search(pattern, cleaned, re.IGNORECASE)
     if match:
         tail = (match.group(1) or "").strip(" ,.:;!?")
@@ -893,7 +898,8 @@ class VoiceManager:
             raise VoiceUnavailableError("Whisper requires numpy.") from error
         if self._whisper_model is None and not self.preload_whisper():
             raise VoiceUnavailableError("Cached Whisper speech model could not be loaded.")
-        prepared = boost_speech_pcm(pcm_data, min_active_rms=30.0) if ac_rms(pcm_data) < 600.0 else pcm_data
+        raw_rms = ac_rms(pcm_data)
+        prepared = boost_speech_pcm(pcm_data, min_active_rms=30.0) if raw_rms < 600.0 else pcm_data
         audio_samples = np.frombuffer(prepared, dtype=np.int16).astype(np.float32)
         audio_samples /= 32768.0
         with self._whisper_lock:
@@ -903,12 +909,21 @@ class VoiceManager:
                 beam_size=2,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt=(
-                    "Hey NOVA, open browser, Chrome, Edge, YouTube, Gmail, calendar, "
-                    "battery, volume, brightness, go to sleep."
-                ),
+                repetition_penalty=1.15,
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.4,
+                initial_prompt="Hey NOVA.",
             )
-            return " ".join(segment.text.strip() for segment in segments).strip()
+            text = " ".join(segment.text.strip() for segment in segments).strip()
+        lowered = re.sub(r"[^a-z\s]", "", text.lower()).strip()
+        if lowered in {
+            "thanks for watching",
+            "thank you for watching",
+            "please subscribe",
+            "like and subscribe",
+        }:
+            return ""
+        return text
 
     def _transcribe_pcm_whisper(self, pcm_data: bytes) -> str:
         try:

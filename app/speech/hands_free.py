@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import threading
@@ -233,7 +234,7 @@ class HandsFreeListener:
             return
         self.last_heard = cleaned[:100]
 
-        wake_sub = find_wake_in_stream(cleaned)
+        wake_sub = find_wake_in_stream(cleaned, allow_bare_nova=False)
         if is_sleep_command(cleaned) or (wake_sub is not None and is_sleep_command(wake_sub)):
             self._enter_sleep(play_audio_cue=True)
             return
@@ -276,6 +277,7 @@ class HandsFreeListener:
         except TypeError:
             wake_rec = cmd_rec
 
+        decode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nova-asr-decode")
         wake_in_utt = False
         wake_detected_at = 0.0
         last_speech_at = time.monotonic()
@@ -283,19 +285,23 @@ class HandsFreeListener:
         last_cmd_partial = ""
         last_partial_sent = ""
         last_reset_at = time.monotonic()
+        utt_has_speech = False
+        speech_frames = 0
+        was_speaking = False
         barge_hits = 0
         failed_devices: set[int] = set()
         failovers = 0
         pre_roll: deque[bytes] = deque(maxlen=15)
         utt_chunks: list[bytes] = []
 
-        def _complete_utterance(vosk_text: str, was_wake: bool) -> None:
-            captured_pcm = b"".join(utt_chunks)
-            utt_chunks.clear()
-            if vosk_text and is_sleep_command(vosk_text):
+        def _complete_utterance_pcm(captured_pcm: bytes, vosk_text: str, was_wake: bool) -> None:
+            if self._stop_event.is_set():
+                return
+            vosk_clean = " ".join(re.sub(r"\[unk\]", " ", str(vosk_text or ""), flags=re.IGNORECASE).split()).strip(" .?!,")
+            if vosk_clean and is_sleep_command(vosk_clean):
                 self._enter_sleep(play_audio_cue=True)
                 return
-            if whisper_ready and len(captured_pcm) >= 6400:
+            if whisper_ready and len(captured_pcm) >= 4800:
                 try:
                     w_spoken = self.voice.transcribe_command_whisper(captured_pcm)
                 except Exception:
@@ -320,7 +326,8 @@ class HandsFreeListener:
                                     self._awake_until = time.monotonic() + self.awake_timeout_seconds
                                 self.on_command(sub_clean)
                             return
-                        if len(cleaned_w) >= 2 and cleaned_w.lower() not in {"hey nova", "ok nova", "okay nova", "nova"}:
+                        wake_fillers = {"hey", "nova", "noah", "ok", "okay", "hi", "hello", "um", "uh", "you"}
+                        if len(cleaned_w) >= 2 and cleaned_w.lower() not in wake_fillers:
                             self.last_heard = cleaned_w[:100]
                             with self._state_lock:
                                 self._awake_until = time.monotonic() + self.awake_timeout_seconds
@@ -328,261 +335,311 @@ class HandsFreeListener:
                         return
                     self._dispatch_recognized_text(cleaned_w, False)
                     return
-            if vosk_text:
-                self._dispatch_recognized_text(vosk_text, was_wake)
+            if vosk_clean:
+                self._dispatch_recognized_text(vosk_clean, was_wake)
 
-        while not self._stop_event.is_set():
-            target_dev, capture_rate, capture_ch = self.voice.resolve_stream_config(self.voice.input_device)
-            threshold = self.voice.calibrate_noise_floor()
-            block_frames = max(256, capture_rate // 10)  # 100ms chunks
-            rate_state = None
-            agc_gain = 1.0
-            reopen_reason = ""
+        def _flush_utterance(vosk_text: str, was_wake_flag: bool, now_ts: float) -> None:
+            nonlocal wake_in_utt, utt_has_speech, speech_frames, last_cmd_partial, last_partial_sent, last_reset_at
+            captured_pcm = b"".join(utt_chunks)
+            utt_chunks.clear()
+            wake_in_utt = False
+            utt_has_speech = False
+            speech_frames = 0
+            last_cmd_partial = ""
+            last_partial_sent = ""
+            last_reset_at = now_ts
+            cmd_rec.Reset()
+            if wake_rec is not cmd_rec:
+                wake_rec.Reset()
+            if vosk_text or ((was_wake_flag or self.is_awake) and len(captured_pcm) >= 4800):
+                decode_executor.submit(_complete_utterance_pcm, captured_pcm, vosk_text, was_wake_flag)
 
-            try:
-                with audio.RawInputStream(
-                    samplerate=capture_rate,
-                    blocksize=block_frames,
-                    channels=capture_ch,
-                    dtype="int16",
-                    device=target_dev,
-                ) as stream:
-                    while not self._stop_event.is_set():
-                        try:
-                            raw_bytes, _overflowed = stream.read(block_frames)
-                        except Exception as err:
-                            reopen_reason = f"Microphone stream error: {err}"
-                            break
+        try:
+            while not self._stop_event.is_set():
+                target_dev, capture_rate, capture_ch = self.voice.resolve_stream_config(self.voice.input_device)
+                threshold = self.voice.calibrate_noise_floor()
+                noise_floor = max(45.0, threshold / 1.65)
+                block_frames = max(256, capture_rate // 10)  # 100ms chunks
+                rate_state = None
+                agc_gain = 1.0
+                reopen_reason = ""
 
-                        block, rate_state = downsample_pcm_16k(
-                            bytes(raw_bytes),
-                            capture_rate,
-                            channels=capture_ch,
-                            state=rate_state,
-                        )
-                        if not block:
-                            continue
+                try:
+                    with audio.RawInputStream(
+                        samplerate=capture_rate,
+                        blocksize=block_frames,
+                        channels=capture_ch,
+                        dtype="int16",
+                        device=target_dev,
+                    ) as stream:
+                        while not self._stop_event.is_set():
+                            try:
+                                raw_bytes, _overflowed = stream.read(block_frames)
+                            except Exception as err:
+                                reopen_reason = f"Microphone stream error: {err}"
+                                break
 
-                        now = time.monotonic()
-                        rms = ac_rms(block)
-                        self.live_level = int(
-                            max(0.0, min((rms / max(threshold * 2.2, 480.0)) * 100.0, 100.0))
-                        )
+                            block, rate_state = downsample_pcm_16k(
+                                bytes(raw_bytes),
+                                capture_rate,
+                                channels=capture_ch,
+                                state=rate_state,
+                            )
+                            if not block:
+                                continue
 
-                        with self._state_lock:
-                            if self._force_sleep_requested or self._force_wake_requested:
-                                self._force_sleep_requested = False
-                                self._force_wake_requested = False
+                            now = time.monotonic()
+                            rms = ac_rms(block)
+                            self.live_level = int(
+                                max(0.0, min((rms / max(threshold * 2.2, 480.0)) * 100.0, 100.0))
+                            )
+
+                            with self._state_lock:
+                                if self._force_sleep_requested or self._force_wake_requested:
+                                    self._force_sleep_requested = False
+                                    self._force_wake_requested = False
+                                    wake_in_utt = False
+                                    utt_has_speech = False
+                                    speech_frames = 0
+                                    last_cmd_partial = ""
+                                    last_partial_sent = ""
+                                    last_partial_change_at = now
+                                    utt_chunks.clear()
+                                    pre_roll.clear()
+                                    cmd_rec.Reset()
+                                    if wake_rec is not cmd_rec:
+                                        wake_rec.Reset()
+
+                            if self._speaking_event.is_set():
+                                if not was_speaking:
+                                    was_speaking = True
+                                    wake_in_utt = False
+                                    utt_has_speech = False
+                                    speech_frames = 0
+                                    last_cmd_partial = ""
+                                    last_partial_sent = ""
+                                    utt_chunks.clear()
+                                    pre_roll.clear()
+                                    cmd_rec.Reset()
+                                    if wake_rec is not cmd_rec:
+                                        wake_rec.Reset()
+                                barge_threshold = max(1400.0, threshold * 2.4)
+                                if rms >= barge_threshold:
+                                    barge_hits += 1
+                                    if barge_hits >= 2:
+                                        barge_hits = 0
+                                        was_speaking = False
+                                        self.voice.stop_speaking()
+                                        self.set_speaking(False)
+                                        self._enter_awake(play_audio_cue=False)
+                                        if self.on_barge_in is not None:
+                                            try:
+                                                self.on_barge_in()
+                                            except Exception:
+                                                pass
+                                else:
+                                    barge_hits = 0
+                                continue
+                            if was_speaking:
+                                was_speaking = False
+                                last_speech_at = now
+                                last_partial_change_at = now
+
+                            barge_hits = 0
+                            if not utt_has_speech and not wake_in_utt and not last_cmd_partial and rms < threshold * 1.15:
+                                noise_floor = noise_floor * 0.96 + rms * 0.04
+                                threshold = max(110.0, min(noise_floor * 1.65, 1800.0))
+
+                            if self.on_level is not None and (self.is_awake or wake_in_utt):
+                                span = max(threshold * 1.8, 520.0)
+                                norm_level = max(0.0, min((rms - threshold * 0.45) / span, 1.0))
+                                try:
+                                    self.on_level(norm_level)
+                                except Exception:
+                                    pass
+
+                            with self._state_lock:
+                                timed_out = (
+                                    self._awake
+                                    and not wake_in_utt
+                                    and not utt_has_speech
+                                    and self._awake_until > 0
+                                    and now >= self._awake_until
+                                )
+                            if timed_out:
                                 wake_in_utt = False
+                                utt_has_speech = False
+                                speech_frames = 0
                                 last_cmd_partial = ""
                                 last_partial_sent = ""
-                                last_partial_change_at = now
                                 utt_chunks.clear()
                                 pre_roll.clear()
                                 cmd_rec.Reset()
                                 if wake_rec is not cmd_rec:
                                     wake_rec.Reset()
+                                self._enter_sleep(play_audio_cue=True)
+                                continue
 
-                        if self._speaking_event.is_set():
-                            barge_threshold = max(1400.0, threshold * 2.4)
-                            if rms >= barge_threshold:
-                                barge_hits += 1
-                                if barge_hits >= 2:
-                                    barge_hits = 0
-                                    self.voice.stop_speaking()
-                                    self.set_speaking(False)
-                                    self._enter_awake(play_audio_cue=False)
+                            if rms >= threshold:
+                                last_speech_at = now
+                                speech_frames += 1
+                                if speech_frames >= 2 or wake_in_utt:
+                                    utt_has_speech = True
+                                with self._state_lock:
+                                    if self._awake:
+                                        self._awake_until = now + self.awake_timeout_seconds
+
+                            pre_roll.append(block)
+                            if wake_in_utt or utt_chunks or (self.is_awake and rms >= threshold):
+                                if not utt_chunks and len(pre_roll) > 1:
+                                    utt_chunks.extend(list(pre_roll)[-6:])
+                                elif len(utt_chunks) < 140:
+                                    utt_chunks.append(block)
+
+                            if (
+                                utt_chunks
+                                and not utt_has_speech
+                                and not wake_in_utt
+                                and not last_cmd_partial
+                                and (now - last_speech_at) >= 0.55
+                            ):
+                                utt_chunks.clear()
+                                speech_frames = 0
+
+                            decoded_block, agc_gain = apply_envelope_agc(
+                                block,
+                                current_gain=agc_gain,
+                                min_active_rms=max(40.0, min(threshold * 0.6, 180.0)),
+                            )
+                            pcm_ptr = vosk_ffi.from_buffer("char[]", decoded_block)
+
+                            with self._state_lock:
+                                in_sleep_cooldown = (not self._awake) and (now < self._sleep_cooldown_until)
+                            if in_sleep_cooldown:
+                                continue
+
+                            cmd_acc = cmd_rec.AcceptWaveform(pcm_ptr)
+                            wake_acc = (
+                                wake_rec.AcceptWaveform(pcm_ptr)
+                                if (wake_rec is not cmd_rec and not self.is_awake)
+                                else False
+                            )
+
+                            if not self.is_awake and not wake_in_utt and wake_rec is not cmd_rec:
+                                w_txt = (
+                                    str(json.loads(wake_rec.Result()).get("text", ""))
+                                    if wake_acc
+                                    else str(json.loads(wake_rec.PartialResult()).get("partial", ""))
+                                )
+                                if is_sleep_command(w_txt):
+                                    wake_in_utt = False
+                                    last_cmd_partial = ""
+                                    last_partial_sent = ""
+                                    wake_rec.Reset()
+                                    cmd_rec.Reset()
+                                elif find_wake_in_stream(w_txt, allow_bare_nova=False) is not None:
+                                    wake_in_utt = True
+                                    utt_has_speech = True
+                                    wake_detected_at = now
+                                    last_partial_change_at = now
+                                    utt_chunks = list(pre_roll)
+                                    self.last_heard = "Hey NOVA"
+                                    self._enter_awake(play_audio_cue=True)
+                                    wake_rec.Reset()
+                                    if last_cmd_partial and find_wake_in_stream(last_cmd_partial, allow_bare_nova=False) is None and len(last_cmd_partial.split()) <= 3:
+                                        last_cmd_partial = ""
+                                        last_partial_sent = ""
+                                        cmd_rec.Reset()
+                                elif wake_acc or (now - last_reset_at) >= 4.0:
+                                    last_reset_at = now
+                                    if not last_cmd_partial:
+                                        wake_rec.Reset()
+                                        cmd_rec.Reset()
+
+                            if cmd_acc:
+                                final_text = str(json.loads(cmd_rec.Result()).get("text", "")).strip()
+                                _flush_utterance(final_text, wake_in_utt, now)
+                                continue
+
+                            partial = str(json.loads(cmd_rec.PartialResult()).get("partial", "")).strip()
+                            if partial != last_cmd_partial:
+                                last_cmd_partial = partial
+                                last_partial_change_at = now
+                            if partial:
+                                if is_sleep_command(partial) and (self.is_awake or wake_in_utt):
+                                    wake_in_utt = False
+                                    utt_has_speech = False
+                                    speech_frames = 0
+                                    last_cmd_partial = ""
+                                    last_partial_sent = ""
+                                    last_reset_at = now
+                                    utt_chunks.clear()
                                     cmd_rec.Reset()
                                     if wake_rec is not cmd_rec:
                                         wake_rec.Reset()
-                                    if self.on_barge_in is not None:
+                                    self._enter_sleep(play_audio_cue=True)
+                                    continue
+                                if not self.is_awake and not wake_in_utt:
+                                    if find_wake_in_stream(partial, allow_bare_nova=False) is not None:
+                                        wake_in_utt = True
+                                        utt_has_speech = True
+                                        wake_detected_at = now
+                                        utt_chunks = list(pre_roll)
+                                        self._enter_awake(play_audio_cue=True)
+                                if (self.is_awake or wake_in_utt) and not utt_chunks:
+                                    utt_chunks.extend(list(pre_roll)[-6:])
+                                if self.is_awake:
+                                    utt_has_speech = True
+                                if (self.is_awake or wake_in_utt) and self.on_partial is not None:
+                                    shown = extract_wake_command(partial, include_aliases=True)
+                                    clean_partial = shown if shown is not None else partial
+                                    if clean_partial and clean_partial != last_partial_sent:
+                                        last_partial_sent = clean_partial
+                                        self.last_heard = clean_partial[:100]
                                         try:
-                                            self.on_barge_in()
+                                            self.on_partial(clean_partial)
                                         except Exception:
                                             pass
-                            else:
-                                barge_hits = 0
-                            continue
 
-                        barge_hits = 0
-                        if self.on_level is not None and (self.is_awake or wake_in_utt):
-                            span = max(threshold * 1.8, 520.0)
-                            norm_level = max(0.0, min((rms - threshold * 0.45) / span, 1.0))
-                            try:
-                                self.on_level(norm_level)
-                            except Exception:
-                                pass
+                            if len(utt_chunks) >= 5 and (wake_in_utt or utt_has_speech or bool(partial)):
+                                silence_elapsed = now - last_speech_at
+                                partial_idle = now - last_partial_change_at
+                                since_wake = (now - wake_detected_at) if wake_in_utt else 2.0
+                                ready_to_flush = (
+                                    (silence_elapsed >= 0.80 and (not partial or partial_idle >= 0.70))
+                                    or (bool(partial) and partial_idle >= 1.55)
+                                    or len(utt_chunks) >= 135
+                                )
+                                if since_wake >= 0.85 and ready_to_flush:
+                                    final_text = str(json.loads(cmd_rec.FinalResult()).get("text", "")).strip() or partial
+                                    _flush_utterance(final_text, wake_in_utt, now)
+                except Exception as err:
+                    reopen_reason = f"Microphone stream error: {err}"
 
-                        with self._state_lock:
-                            timed_out = (
-                                self._awake
-                                and not wake_in_utt
-                                and self._awake_until > 0
-                                and now >= self._awake_until
-                            )
-                        if timed_out:
-                            wake_in_utt = False
-                            last_cmd_partial = ""
-                            last_partial_sent = ""
-                            utt_chunks.clear()
-                            pre_roll.clear()
-                            cmd_rec.Reset()
-                            if wake_rec is not cmd_rec:
-                                wake_rec.Reset()
-                            self._enter_sleep(play_audio_cue=True)
-                            continue
-
-                        if rms >= threshold:
-                            last_speech_at = now
-                            with self._state_lock:
-                                if self._awake:
-                                    self._awake_until = now + self.awake_timeout_seconds
-
-                        pre_roll.append(block)
-                        if wake_in_utt or utt_chunks or (self.is_awake and rms >= threshold * 0.65):
-                            if not utt_chunks and len(pre_roll) > 1:
-                                utt_chunks.extend(list(pre_roll)[-6:])
-                            elif len(utt_chunks) < 160:
-                                utt_chunks.append(block)
-
-                        decoded_block, agc_gain = apply_envelope_agc(
-                            block,
-                            current_gain=agc_gain,
-                            min_active_rms=max(40.0, min(threshold * 0.6, 180.0)),
-                        )
-                        pcm_ptr = vosk_ffi.from_buffer("char[]", decoded_block)
-
-                        with self._state_lock:
-                            in_sleep_cooldown = (not self._awake) and (now < self._sleep_cooldown_until)
-                        if in_sleep_cooldown:
-                            continue
-
-                        cmd_acc = cmd_rec.AcceptWaveform(pcm_ptr)
-                        wake_acc = (
-                            wake_rec.AcceptWaveform(pcm_ptr)
-                            if (wake_rec is not cmd_rec and not self.is_awake)
-                            else False
-                        )
-
-                        if not self.is_awake and not wake_in_utt and wake_rec is not cmd_rec:
-                            w_txt = (
-                                str(json.loads(wake_rec.Result()).get("text", ""))
-                                if wake_acc
-                                else str(json.loads(wake_rec.PartialResult()).get("partial", ""))
-                            )
-                            if is_sleep_command(w_txt):
-                                wake_in_utt = False
-                                last_cmd_partial = ""
-                                last_partial_sent = ""
-                                wake_rec.Reset()
-                                cmd_rec.Reset()
-                            elif find_wake_in_stream(w_txt, allow_bare_nova=False) is not None:
-                                wake_in_utt = True
-                                wake_detected_at = now
-                                last_partial_change_at = now
-                                utt_chunks = list(pre_roll)
-                                self.last_heard = "Hey NOVA"
-                                self._enter_awake(play_audio_cue=True)
-                                wake_rec.Reset()
-                                # If cmd_rec misheard the wake prefix without an embedded wake word, reset it so trailing speech isn't dropped
-                                if last_cmd_partial and find_wake_in_stream(last_cmd_partial, allow_bare_nova=False) is None and len(last_cmd_partial.split()) <= 3:
-                                    last_cmd_partial = ""
-                                    last_partial_sent = ""
-                                    cmd_rec.Reset()
-                            elif wake_acc or (now - last_reset_at) >= 4.0:
-                                last_reset_at = now
-                                if not last_cmd_partial:
-                                    wake_rec.Reset()
-                                    cmd_rec.Reset()
-
-                        if cmd_acc:
-                            final_text = str(json.loads(cmd_rec.Result()).get("text", "")).strip()
-                            was_wake = wake_in_utt
-                            wake_in_utt = False
-                            last_cmd_partial = ""
-                            last_partial_sent = ""
-                            last_reset_at = now
-                            cmd_rec.Reset()
-                            if wake_rec is not cmd_rec:
-                                wake_rec.Reset()
-                            if final_text or (was_wake and len(utt_chunks) >= 6):
-                                _complete_utterance(final_text, was_wake)
-                            else:
-                                utt_chunks.clear()
-                            continue
-
-                        partial = str(json.loads(cmd_rec.PartialResult()).get("partial", "")).strip()
-                        if partial != last_cmd_partial:
-                            last_cmd_partial = partial
-                            last_partial_change_at = now
-                        if partial:
-                            if is_sleep_command(partial) and (self.is_awake or wake_in_utt):
-                                wake_in_utt = False
-                                last_cmd_partial = ""
-                                last_partial_sent = ""
-                                last_reset_at = now
-                                utt_chunks.clear()
-                                cmd_rec.Reset()
-                                if wake_rec is not cmd_rec:
-                                    wake_rec.Reset()
-                                self._enter_sleep(play_audio_cue=True)
-                                continue
-                            if not self.is_awake and not wake_in_utt:
-                                if find_wake_in_stream(partial, allow_bare_nova=False) is not None:
-                                    wake_in_utt = True
-                                    wake_detected_at = now
-                                    utt_chunks = list(pre_roll)
-                                    self._enter_awake(play_audio_cue=True)
-                            if (self.is_awake or wake_in_utt) and self.on_partial is not None:
-                                shown = extract_wake_command(partial, include_aliases=True)
-                                clean_partial = shown if shown is not None else partial
-                                if clean_partial and clean_partial != last_partial_sent:
-                                    last_partial_sent = clean_partial
-                                    self.last_heard = clean_partial[:100]
-                                    try:
-                                        self.on_partial(clean_partial)
-                                    except Exception:
-                                        pass
-
-                            silence_elapsed = now - last_speech_at
-                            partial_idle = now - last_partial_change_at
-                            since_wake = (now - wake_detected_at) if wake_in_utt else 2.0
-                            if ((silence_elapsed >= 1.0 and partial_idle >= 0.9) or partial_idle >= 1.65) and since_wake >= 0.85:
-                                final_text = str(json.loads(cmd_rec.FinalResult()).get("text", "")).strip() or partial
-                                was_wake = wake_in_utt
-                                wake_in_utt = False
-                                last_cmd_partial = ""
-                                last_partial_sent = ""
-                                last_reset_at = now
-                                cmd_rec.Reset()
-                                if wake_rec is not cmd_rec:
-                                    wake_rec.Reset()
-                                _complete_utterance(final_text, was_wake)
-            except Exception as err:
-                reopen_reason = f"Microphone stream error: {err}"
-
-            if self._stop_event.is_set() or not reopen_reason:
-                break
-            if isinstance(target_dev, int):
-                failed_devices.add(target_dev)
-            failovers += 1
-            if failovers > 3:
-                raise VoiceUnavailableError(reopen_reason)
-            new_id, new_name = self.voice.pick_best_working_device(
-                preferred_id=None,
-                exclude_ids=failed_devices,
-            )
-            if new_id is None or new_id in failed_devices:
-                raise VoiceUnavailableError(reopen_reason)
-            cmd_rec.Reset()
-            if wake_rec is not cmd_rec:
-                wake_rec.Reset()
-            if self.on_mic_changed is not None:
-                try:
-                    self.on_mic_changed(new_id, new_name)
-                except Exception:
-                    pass
-            time.sleep(0.15)
+                if self._stop_event.is_set() or not reopen_reason:
+                    break
+                if isinstance(target_dev, int):
+                    failed_devices.add(target_dev)
+                failovers += 1
+                if failovers > 3:
+                    raise VoiceUnavailableError(reopen_reason)
+                new_id, new_name = self.voice.pick_best_working_device(
+                    preferred_id=None,
+                    exclude_ids=failed_devices,
+                )
+                if new_id is None or new_id in failed_devices:
+                    raise VoiceUnavailableError(reopen_reason)
+                cmd_rec.Reset()
+                if wake_rec is not cmd_rec:
+                    wake_rec.Reset()
+                if self.on_mic_changed is not None:
+                    try:
+                        self.on_mic_changed(new_id, new_name)
+                    except Exception:
+                        pass
+                time.sleep(0.15)
+        finally:
+            decode_executor.shutdown(wait=False)
 
     def _loop(self) -> None:
         if isinstance(self.voice, VoiceManager) and self.voice.engine == "vosk":

@@ -609,6 +609,85 @@ class VoiceManagerTests(unittest.TestCase):
         self.assertEqual(decoded, "Open browser.")
         mock_model.transcribe.assert_called_once()
 
+    def test_wake_punctuation_and_awake_orb_decodes_when_vosk_empty(self):
+        import threading
+        import time
+        from types import ModuleType, SimpleNamespace
+
+        # Whisper routinely adds punctuation after greeting words
+        self.assertEqual(extract_wake_command("Hey, Nova.", include_aliases=True), "")
+        self.assertEqual(extract_wake_command("Hey, Nova, open Chrome!", include_aliases=True), "open Chrome")
+        self.assertEqual(find_wake_in_stream("Hey, Nova.", allow_bare_nova=False), "")
+        self.assertEqual(find_wake_in_stream("Hey, Nova, open Chrome.", allow_bare_nova=False), "open Chrome")
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "vosk"
+            model_path.mkdir()
+            vm = VoiceManager(model_path=model_path)
+            mock_whisper = Mock()
+            mock_whisper.transcribe.return_value = ([SimpleNamespace(text=" Open Chrome. ")], Mock())
+            vm._whisper_model = mock_whisper
+
+            loud_block = struct.pack("<1600h", *([900 if (i % 4 < 2) else -900 for i in range(1600)]))
+            quiet_block = b"\x00\x00" * 1600
+
+            audio = ModuleType("sounddevice")
+            stream = MagicMock()
+            stream.__enter__.return_value = stream
+            stream.read.side_effect = [
+                (quiet_block, False),
+                (quiet_block, False),
+                (quiet_block, False),
+                (quiet_block, False),
+            ] + [(loud_block, False)] * 6 + [(quiet_block, False)] * 12
+
+            def _timed_read(_frames):
+                time.sleep(0.05)
+                if _timed_read.idx < len(_timed_read.items):
+                    val = _timed_read.items[_timed_read.idx]
+                    _timed_read.idx += 1
+                    return val
+                return (quiet_block, False)
+
+            _timed_read.items = list(stream.read.side_effect)
+            _timed_read.idx = 0
+            stream.read.side_effect = _timed_read
+            audio.RawInputStream = Mock(return_value=stream)
+
+            vosk = ModuleType("vosk")
+            vosk.Model = Mock(return_value=Mock())
+            rec = Mock()
+            rec.AcceptWaveform.return_value = False
+            rec.PartialResult.return_value = json.dumps({"partial": ""})
+            rec.FinalResult.return_value = json.dumps({"text": ""})
+            rec.Result.return_value = json.dumps({"text": ""})
+            vosk.KaldiRecognizer = Mock(return_value=rec)
+            vosk_cffi = ModuleType("vosk.vosk_cffi")
+            vosk_cffi.ffi = Mock()
+            vosk_cffi.ffi.from_buffer = Mock(side_effect=lambda _k, b: b)
+
+            dispatched: list[str] = []
+            done_event = threading.Event()
+
+            def _on_cmd(cmd: str) -> None:
+                dispatched.append(cmd)
+                done_event.set()
+
+            hl = HandsFreeListener(voice=vm, on_command=_on_cmd)
+            hl.wake_now()
+
+            with patch.dict("sys.modules", {"sounddevice": audio, "vosk": vosk, "vosk.vosk_cffi": vosk_cffi}):
+                with patch.object(vm, "has_whisper", return_value=True):
+                    with patch.object(vm, "resolve_stream_config", return_value=(None, 16_000, 1)):
+                        with patch.object(vm, "calibrate_noise_floor", return_value=140.0):
+                            hl.start()
+                            try:
+                                self.assertTrue(done_event.wait(timeout=3.0))
+                            finally:
+                                hl.stop(timeout=2.0)
+
+            self.assertEqual(dispatched, ["Open Chrome"])
+
 
 if __name__ == "__main__":
     unittest.main()
