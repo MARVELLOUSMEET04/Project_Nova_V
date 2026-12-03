@@ -551,6 +551,50 @@ class VoiceManagerTests(unittest.TestCase):
         finally:
             fastapi_app.set_desktop_hooks(prev_hooks)
 
+    def test_sleep_prevents_rewake_loop_and_smooth_agc_tracks_gain(self):
+        import struct
+        import time
+        from app.speech.voice_manager import (
+            WAKE_GRAMMAR_PHRASES,
+            ac_rms,
+            apply_envelope_agc,
+            find_wake_in_stream,
+            is_sleep_command,
+        )
+
+        # Bare "nova" and "nova sleep" must not sit in standby Vosk grammar
+        self.assertIn("hey nova", WAKE_GRAMMAR_PHRASES)
+        self.assertNotIn("nova", WAKE_GRAMMAR_PHRASES)
+        self.assertNotIn("nova sleep", WAKE_GRAMMAR_PHRASES)
+        self.assertNotIn("sleep nova", WAKE_GRAMMAR_PHRASES)
+
+        self.assertIsNone(find_wake_in_stream("nova", allow_bare_nova=False))
+        self.assertIsNone(find_wake_in_stream("nova sleep"))
+        self.assertIsNone(find_wake_in_stream("hey nova go to sleep"))
+        self.assertEqual(find_wake_in_stream("hey nova", allow_bare_nova=False), "")
+
+        for phrase in ("sleep", "slept", "slip", "go sleep", "go to sleep", "close orb", "hide orb", "goodnight"):
+            self.assertTrue(is_sleep_command(phrase), phrase)
+        self.assertFalse(is_sleep_command("open clock"))
+
+        hl = HandsFreeListener(voice=Mock(), on_command=lambda _c: None)
+        hl.wake_now()
+        self.assertTrue(hl.is_awake)
+        self.assertEqual(hl._sleep_cooldown_until, 0.0)
+        hl.force_sleep()
+        self.assertFalse(hl.is_awake)
+        self.assertGreater(hl._sleep_cooldown_until, time.monotonic())
+        hl.wake_now()
+        self.assertTrue(hl.is_awake)
+        self.assertEqual(hl._sleep_cooldown_until, 0.0)
+
+        samples = [int(220 if (i % 4 < 2) else -220) for i in range(1600)]
+        pcm = struct.pack(f"<{len(samples)}h", *samples)
+        out1, g1 = apply_envelope_agc(pcm, current_gain=1.0)
+        out2, g2 = apply_envelope_agc(pcm, current_gain=g1)
+        self.assertGreater(g2, g1)
+        self.assertGreater(ac_rms(out2), ac_rms(pcm))
+
 
 if __name__ == "__main__":
     unittest.main()

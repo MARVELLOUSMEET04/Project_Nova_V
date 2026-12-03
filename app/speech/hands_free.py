@@ -13,7 +13,7 @@ from app.speech.voice_manager import (
     VoiceManager,
     VoiceUnavailableError,
     ac_rms,
-    boost_speech_pcm,
+    apply_envelope_agc,
     downsample_pcm_16k,
     extract_wake_command,
     find_wake_in_stream,
@@ -59,6 +59,7 @@ class HandsFreeListener:
         self._state_lock = threading.Lock()
         self._awake = False
         self._awake_until = 0.0
+        self._sleep_cooldown_until = 0.0
         self._force_sleep_requested = False
         self._force_wake_requested = False
         self.live_level: int = 0
@@ -92,6 +93,7 @@ class HandsFreeListener:
     def wake_now(self) -> None:
         """Manually wake NOVA into active listening mode immediately."""
         with self._state_lock:
+            self._sleep_cooldown_until = 0.0
             self._force_wake_requested = True
         self._enter_awake(play_audio_cue=True)
 
@@ -101,6 +103,7 @@ class HandsFreeListener:
             was_awake = self._awake
             self._awake = False
             self._awake_until = 0.0
+            self._sleep_cooldown_until = time.monotonic() + 2.5
             self._force_sleep_requested = True
         if was_awake and self.on_sleep is not None:
             try:
@@ -113,6 +116,7 @@ class HandsFreeListener:
             already = self._awake
             self._awake = True
             self._awake_until = time.monotonic() + self.awake_timeout_seconds
+            self._sleep_cooldown_until = 0.0
             self._force_sleep_requested = False
         if not already and play_audio_cue:
             play_chime("wake")
@@ -127,6 +131,8 @@ class HandsFreeListener:
             was_awake = self._awake
             self._awake = False
             self._awake_until = 0.0
+            self._sleep_cooldown_until = time.monotonic() + 2.5
+            self._force_sleep_requested = True
         if was_awake:
             if play_audio_cue:
                 play_chime("sleep")
@@ -278,6 +284,7 @@ class HandsFreeListener:
             threshold = self.voice.calibrate_noise_floor()
             block_frames = max(256, capture_rate // 10)  # 100ms chunks
             rate_state = None
+            agc_gain = 1.0
             reopen_reason = ""
 
             try:
@@ -375,11 +382,18 @@ class HandsFreeListener:
                                 if self._awake:
                                     self._awake_until = now + self.awake_timeout_seconds
 
-                        decoded_block = boost_speech_pcm(
+                        decoded_block, agc_gain = apply_envelope_agc(
                             block,
-                            min_active_rms=max(35.0, min(threshold * 0.6, 180.0)),
+                            current_gain=agc_gain,
+                            min_active_rms=max(40.0, min(threshold * 0.6, 180.0)),
                         )
                         pcm_ptr = vosk_ffi.from_buffer("char[]", decoded_block)
+
+                        with self._state_lock:
+                            in_sleep_cooldown = (not self._awake) and (now < self._sleep_cooldown_until)
+                        if in_sleep_cooldown:
+                            continue
+
                         cmd_acc = cmd_rec.AcceptWaveform(pcm_ptr)
                         wake_acc = (
                             wake_rec.AcceptWaveform(pcm_ptr)
@@ -393,7 +407,13 @@ class HandsFreeListener:
                                 if wake_acc
                                 else str(json.loads(wake_rec.PartialResult()).get("partial", ""))
                             )
-                            if find_wake_in_stream(w_txt) is not None:
+                            if is_sleep_command(w_txt):
+                                wake_in_utt = False
+                                last_cmd_partial = ""
+                                last_partial_sent = ""
+                                wake_rec.Reset()
+                                cmd_rec.Reset()
+                            elif find_wake_in_stream(w_txt, allow_bare_nova=False) is not None:
                                 wake_in_utt = True
                                 wake_detected_at = now
                                 last_partial_change_at = now
@@ -401,7 +421,7 @@ class HandsFreeListener:
                                 self._enter_awake(play_audio_cue=True)
                                 wake_rec.Reset()
                                 # If cmd_rec misheard the wake prefix without an embedded wake word, reset it so trailing speech isn't dropped
-                                if last_cmd_partial and find_wake_in_stream(last_cmd_partial) is None and len(last_cmd_partial.split()) <= 3:
+                                if last_cmd_partial and find_wake_in_stream(last_cmd_partial, allow_bare_nova=False) is None and len(last_cmd_partial.split()) <= 3:
                                     last_cmd_partial = ""
                                     last_partial_sent = ""
                                     cmd_rec.Reset()
@@ -430,8 +450,18 @@ class HandsFreeListener:
                             last_cmd_partial = partial
                             last_partial_change_at = now
                         if partial:
+                            if is_sleep_command(partial) and (self.is_awake or wake_in_utt):
+                                wake_in_utt = False
+                                last_cmd_partial = ""
+                                last_partial_sent = ""
+                                last_reset_at = now
+                                cmd_rec.Reset()
+                                if wake_rec is not cmd_rec:
+                                    wake_rec.Reset()
+                                self._enter_sleep(play_audio_cue=True)
+                                continue
                             if not self.is_awake and not wake_in_utt:
-                                if find_wake_in_stream(partial) is not None:
+                                if find_wake_in_stream(partial, allow_bare_nova=False) is not None:
                                     wake_in_utt = True
                                     wake_detected_at = now
                                     self._enter_awake(play_audio_cue=True)

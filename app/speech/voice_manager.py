@@ -36,7 +36,12 @@ WAKE_PHONETIC_ALIASES = (
 )
 DEFAULT_SLEEP_PHRASES = (
     "go to sleep",
+    "go sleep",
+    "going to sleep",
     "sleep",
+    "sleep now",
+    "slept",
+    "slip",
     "sleep nova",
     "nova sleep",
     "hey nova sleep",
@@ -45,10 +50,13 @@ DEFAULT_SLEEP_PHRASES = (
     "nova go to sleep",
     "stop listening",
     "dismiss",
+    "close orb",
+    "hide orb",
     "that's all",
     "thats all",
     "never mind",
     "nevermind",
+    "goodnight",
     "goodnight nova",
     "bye nova",
 )
@@ -56,13 +64,11 @@ WAKE_GRAMMAR_PHRASES = (
     "hey nova",
     "ok nova",
     "okay nova",
-    "nova",
     "hi nova",
     "hello nova",
     "go to sleep",
-    "sleep nova",
-    "nova sleep",
     "stop listening",
+    "goodnight nova",
     "[unk]",
 )
 WAKE_GRAMMAR_JSON = json.dumps(list(WAKE_GRAMMAR_PHRASES))
@@ -153,17 +159,21 @@ def extract_wake_command(
     return None
 
 
-def find_wake_in_stream(transcript: str) -> str | None:
+def find_wake_in_stream(transcript: str, *, allow_bare_nova: bool = True) -> str | None:
     """Detect a wake phrase at start OR after filler words inside streaming speech."""
-    direct = extract_wake_command(transcript, include_aliases=True)
-    if direct is not None:
-        return direct
     if not isinstance(transcript, str):
         return None
     stripped_unk = re.sub(r"\[unk\]", " ", transcript, flags=re.IGNORECASE)
     cleaned = " ".join(stripped_unk.strip().split())
-    if not cleaned:
+    if not cleaned or is_sleep_command(cleaned):
         return None
+    direct = extract_wake_command(cleaned, include_aliases=True)
+    if direct is not None:
+        if not allow_bare_nova and direct == "" and cleaned.lower() in {"nova", "a nova"}:
+            return None
+        if is_sleep_command(direct):
+            return None
+        return direct
     multi_phrases = (
         "hey nova",
         "ok nova",
@@ -179,6 +189,8 @@ def find_wake_in_stream(transcript: str) -> str | None:
     match = re.search(pattern, cleaned, re.IGNORECASE)
     if match:
         tail = (match.group(1) or "").strip(" ,.:;!?")
+        if is_sleep_command(tail):
+            return None
         return tail
     return None
 
@@ -193,7 +205,8 @@ def is_sleep_command(transcript: str) -> bool:
     if not norm:
         return False
     return norm in DEFAULT_SLEEP_PHRASES or any(
-        norm.endswith(f" {phrase}") for phrase in ("go to sleep", "sleep nova", "stop listening", "goodnight nova")
+        norm.endswith(f" {phrase}")
+        for phrase in ("go to sleep", "go sleep", "sleep now", "sleep nova", "stop listening", "goodnight nova")
     )
 
 
@@ -252,6 +265,40 @@ def pcm_has_signal(pcm_bytes: bytes) -> bool:
         return False
     samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
     return any(sample != 0 for sample in samples)
+
+
+def apply_envelope_agc(
+    pcm_bytes: bytes,
+    current_gain: float = 1.0,
+    *,
+    target_rms: float = 1600.0,
+    max_gain: float = 3.2,
+    min_active_rms: float = 40.0,
+) -> tuple[bytes, float]:
+    """Smoothly track microphone gain across chunks without syllable-edge volume pumping."""
+    sample_count = len(pcm_bytes) // 2
+    if sample_count == 0:
+        return pcm_bytes, current_gain
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
+    mean = sum(samples) / sample_count
+    centered = [sample - mean for sample in samples]
+    rms = math.sqrt(sum(val * val for val in centered) / sample_count)
+    peak = max(abs(val) for val in centered)
+    if peak < 1.0:
+        return pcm_bytes, max(1.0, current_gain * 0.9 + 0.1)
+    if rms >= min_active_rms:
+        desired = min(max_gain, max(1.0, target_rms / rms))
+        next_gain = current_gain * 0.78 + desired * 0.22
+    else:
+        next_gain = current_gain * 0.92 + 1.0 * 0.08
+    safe_gain = min(next_gain, 28000.0 / peak)
+    if safe_gain <= 1.03 and abs(mean) < 8.0:
+        return pcm_bytes, next_gain
+    scaled = struct.pack(
+        f"<{sample_count}h",
+        *[max(-32767, min(32767, int(round(val * safe_gain)))) for val in centered],
+    )
+    return scaled, next_gain
 
 
 def boost_speech_pcm(
